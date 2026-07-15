@@ -1,0 +1,1 @@
+"""FlashInfer-Bench examples."""

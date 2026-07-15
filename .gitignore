@@ -46,6 +46,7 @@ web/**/public
 .vscode
 
 tmp/
+trace_assets/
 AGENTS.md
 
 .env

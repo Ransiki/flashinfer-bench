@@ -1,0 +1,10 @@
+# Optional MoE-focused evaluation config for larger FP8 stress profiles.
+# The default flashinfer-bench config works for the smoke preset. Use this file for
+# model-sourced coverage/perf shapes where larger FP8 reductions need a looser
+# absolute tolerance than the small smoke set.
+
+op_type_config:
+  moe:
+    rtol: 0.02
+    atol: 0.1
+    required_matched_ratio: 0.95
