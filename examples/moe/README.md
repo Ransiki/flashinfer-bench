@@ -21,10 +21,11 @@ python -m examples.moe.generate_trace_set \
 Available presets:
 
 - `smoke`: one small correctness/perf sanity workload.
-- `coverage`: DeepSeek-V3/R1 and Qwen3-235B-A22B local-rank expert-slice shapes using
-  default routing with skewed logits toward local experts.
-- `perf`: the same model-sourced shapes with additional sequence lengths for manual or nightly
-  performance checks.
+- `correctness`: a small full-expert case plus two complementary EP slices.
+- `coverage`: 23 workloads covering token counts `1/16/64`, top-k `1/2/4/8`, balanced through
+  heavily skewed routing, local expert counts `1/2/4/8/16`, multiple offsets, and one representative
+  DeepSeek-V3/R1 and Qwen3-235B-A22B shape.
+- `nightly`: the coverage matrix plus model-sourced token counts through 256.
 
 Manual shape generation is still available by omitting `--preset` and passing `--seq-len`,
 `--hidden-size`, `--intermediate-size`, `--num-experts`, `--num-local-experts`, `--top-k`,
@@ -40,12 +41,25 @@ flashinfer-bench run --local tmp/moe-trace \
   --num-trials 1
 ```
 
-For `coverage` or `perf`, omit `--solutions` to run all generated FlashInfer solutions. Multi-definition
+For multi-definition presets, omit `--solutions` to run all generated FlashInfer solutions. Multi-definition
 trace-sets suffix the solution name with the definition name so each solution remains uniquely
 bound to one definition.
 
-Use `--config examples/moe/eval_config.yaml` for the model-sourced `coverage` and `perf`
-presets. Their larger FP8 reductions need a looser absolute tolerance than the small smoke case.
+The runner executes the definition's independent Torch reference before timing every solution. The
+low-bit evaluator writes maximum absolute/relative error and matched ratio into every output trace.
+`examples/moe/eval_config.yaml` uses the public FlashInfer FP8 fused-MoE test policy: `atol=0.1`,
+`rtol=0.2`, and at least 85% matched BF16 output elements. These tolerances account for fused FP8
+GEMM accumulation and are applied as a hard pass/fail gate, with detailed errors stored in traces.
+
+Run the focused full-expert and EP-slice correctness diagnostic:
+
+```bash
+python -m examples.moe.validate_correctness \
+  --output tmp/moe-correctness.json
+```
+
+This uses one deterministic full-expert workload to check the full kernel, each local expert slice,
+the sum of reference slices, and the sum of kernel slices against the same full Torch reference.
 
 Run the independent standalone benchmark on the same trace-set:
 
@@ -74,5 +88,6 @@ This keeps the migration comparison focused on the data-model integration rather
 method differences.
 
 Current scope is intentionally default-routing FP8 block-scale MoE through the public FlashInfer
-release and online cubin path. It does not yet cover DeepSeekV3 routing semantics, grouped top-k
-routing, end-to-end TP/EP execution, or private activation/cubin paths.
+release and online cubin path. It validates the numerical contract of local EP slices, but does not
+run a distributed TP/EP process group. DeepSeekV3 sigmoid/grouped-top-k routing and private
+activation/cubin paths remain out of scope.

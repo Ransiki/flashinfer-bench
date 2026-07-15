@@ -19,7 +19,8 @@ import torch
 
 
 BLOCK_SIZE = 128
-WORKLOAD_RANDOM_AMPLITUDE = 0.1
+WORKLOAD_ACTIVATION_AMPLITUDE = 2.0
+WORKLOAD_WEIGHT_AMPLITUDE = 1.0
 SOLUTION_NAME = "flashinfer_fp8_block_scale_moe"
 SOLUTION_AUTHOR = "baseline"
 
@@ -63,16 +64,14 @@ class MoeShape:
             raise ValueError("num_experts must be positive")
         if self.num_local_experts <= 0:
             raise ValueError("num_local_experts must be positive")
-        if self.top_k <= 0 or self.top_k > self.num_experts:
-            raise ValueError("top_k must be in [1, num_experts]")
+        if self.top_k <= 0 or self.top_k >= self.num_experts:
+            raise ValueError("top_k must be in [1, num_experts)")
         if self.num_local_experts > self.num_experts:
             raise ValueError("num_local_experts must not exceed num_experts")
         if self.local_expert_offset < 0:
             raise ValueError("local_expert_offset must be non-negative")
         if self.local_expert_offset + self.num_local_experts > self.num_experts:
-            raise ValueError(
-                "local_expert_offset + num_local_experts must not exceed num_experts"
-            )
+            raise ValueError("local_expert_offset + num_local_experts must not exceed num_experts")
         if self.hidden_size % BLOCK_SIZE != 0:
             raise ValueError(f"hidden_size must be divisible by {BLOCK_SIZE}")
         if self.intermediate_size % BLOCK_SIZE != 0:
@@ -81,11 +80,98 @@ class MoeShape:
             raise ValueError("routed_scaling_factor must be positive")
 
 
+DEEPSEEK_MODEL_SOURCE = (
+    "deepseek-ai/DeepSeek-V3 config.json: hidden_size=7168, "
+    "moe_intermediate_size=2048, n_routed_experts=256, "
+    "num_experts_per_tok=8, routed_scaling_factor=2.5"
+)
+QWEN_MODEL_SOURCE = (
+    "Qwen/Qwen3-235B-A22B config.json: hidden_size=4096, "
+    "moe_intermediate_size=1536, num_experts=128, num_experts_per_tok=8"
+)
+
+
+def _synthetic_coverage_shapes() -> tuple[MoeShape, ...]:
+    shapes: List[MoeShape] = []
+
+    # Sweep token count and top-k using full local expert residency.
+    for top_k in (1, 2, 4, 8):
+        shapes.append(
+            MoeShape(
+                seq_lens=(1, 16, 64),
+                num_experts=16,
+                top_k=top_k,
+                num_local_experts=16,
+                hidden_size=1024,
+                intermediate_size=512,
+                model_tag="synthetic-coverage",
+                model_source="synthetic top-k and token-count coverage profile",
+            )
+        )
+
+    # Sweep routing balance without changing the mathematical definition.
+    for routing_skew in (2.0, 8.0):
+        shapes.append(
+            MoeShape(
+                seq_lens=(16,),
+                num_experts=8,
+                top_k=2,
+                num_local_experts=8,
+                hidden_size=1024,
+                intermediate_size=512,
+                routing_skew=routing_skew,
+                model_tag="synthetic-routing",
+                model_source="synthetic balanced-to-heavy routing coverage profile",
+            )
+        )
+
+    # Sweep local expert subset sizes and offsets, including remote routes.
+    for num_local_experts, offsets in ((1, (0, 7)), (2, (0, 3, 6)), (4, (0, 4))):
+        for offset in offsets:
+            shapes.append(
+                MoeShape(
+                    seq_lens=(16,),
+                    num_experts=8,
+                    top_k=2,
+                    num_local_experts=num_local_experts,
+                    local_expert_offset=offset,
+                    hidden_size=1024,
+                    intermediate_size=512,
+                    model_tag="synthetic-ep-slice",
+                    model_source="synthetic local expert subset and offset coverage profile",
+                )
+            )
+    return tuple(shapes)
+
+
+SYNTHETIC_COVERAGE_SHAPES = _synthetic_coverage_shapes()
+
+
 PRESET_SHAPES: Dict[str, tuple[MoeShape, ...]] = {
-    "smoke": (
-        MoeShape(),
+    "smoke": (MoeShape(),),
+    "correctness": (
+        MoeShape(seq_lens=(1, 16)),
+        MoeShape(
+            seq_lens=(16,),
+            num_experts=8,
+            top_k=2,
+            num_local_experts=4,
+            local_expert_offset=0,
+            model_tag="synthetic-ep-slice",
+            model_source="synthetic EP correctness profile",
+        ),
+        MoeShape(
+            seq_lens=(16,),
+            num_experts=8,
+            top_k=2,
+            num_local_experts=4,
+            local_expert_offset=4,
+            model_tag="synthetic-ep-slice",
+            model_source="synthetic EP correctness profile",
+        ),
     ),
-    "coverage": (
+    "coverage": SYNTHETIC_COVERAGE_SHAPES
+    + (
         MoeShape(
             seq_lens=(16,),
             num_experts=256,
@@ -96,11 +182,7 @@ PRESET_SHAPES: Dict[str, tuple[MoeShape, ...]] = {
             local_expert_offset=32,
             routing_skew=8.0,
             model_tag="deepseek-v3-r1-local-slice",
-            model_source=(
-                "deepseek-ai/DeepSeek-V3 config.json: hidden_size=7168, "
-                "moe_intermediate_size=2048, n_routed_experts=256, "
-                "num_experts_per_tok=8, routed_scaling_factor=2.5"
-            ),
+            model_source=DEEPSEEK_MODEL_SOURCE,
         ),
         MoeShape(
             seq_lens=(16,),
@@ -112,16 +194,13 @@ PRESET_SHAPES: Dict[str, tuple[MoeShape, ...]] = {
             local_expert_offset=16,
             routing_skew=8.0,
             model_tag="qwen3-235b-a22b-local-slice",
-            model_source=(
-                "Qwen/Qwen3-235B-A22B config.json: hidden_size=4096, "
-                "moe_intermediate_size=1536, num_experts=128, "
-                "num_experts_per_tok=8"
-            ),
+            model_source=QWEN_MODEL_SOURCE,
         ),
     ),
-    "perf": (
+    "nightly": SYNTHETIC_COVERAGE_SHAPES
+    + (
         MoeShape(
-            seq_lens=(16, 64),
+            seq_lens=(1, 16, 64, 256),
             num_experts=256,
             top_k=8,
             num_local_experts=8,
@@ -130,14 +209,10 @@ PRESET_SHAPES: Dict[str, tuple[MoeShape, ...]] = {
             local_expert_offset=32,
             routing_skew=8.0,
             model_tag="deepseek-v3-r1-local-slice",
-            model_source=(
-                "deepseek-ai/DeepSeek-V3 config.json: hidden_size=7168, "
-                "moe_intermediate_size=2048, n_routed_experts=256, "
-                "num_experts_per_tok=8, routed_scaling_factor=2.5"
-            ),
+            model_source=DEEPSEEK_MODEL_SOURCE,
         ),
         MoeShape(
-            seq_lens=(16, 64),
+            seq_lens=(1, 16, 64, 256),
             num_experts=128,
             top_k=8,
             num_local_experts=8,
@@ -146,11 +221,7 @@ PRESET_SHAPES: Dict[str, tuple[MoeShape, ...]] = {
             local_expert_offset=16,
             routing_skew=8.0,
             model_tag="qwen3-235b-a22b-local-slice",
-            model_source=(
-                "Qwen/Qwen3-235B-A22B config.json: hidden_size=4096, "
-                "moe_intermediate_size=1536, num_experts=128, "
-                "num_experts_per_tok=8"
-            ),
+            model_source=QWEN_MODEL_SOURCE,
         ),
     ),
 }
@@ -243,10 +314,17 @@ from __future__ import annotations
 
 import os
 import re
+import inspect
 from importlib import metadata
 
 
-def _require_public_runtime() -> None:
+_RUNTIME_VALIDATED = False
+
+
+def _require_public_runtime(fn) -> None:
+    global _RUNTIME_VALIDATED
+    if _RUNTIME_VALIDATED:
+        return
     blocked = [
         "FLASHINFER_PRIVATE_CUBIN_DIR",
         "FLASHINFER_PRIVATE_CUBINS_REPOSITORY",
@@ -272,6 +350,8 @@ def _require_public_runtime() -> None:
             "public FlashInfer MoE benchmark targets the latest release API; "
             f"flashinfer-python>=0.6.14 is required, found {version}"
         )
+    _require_moe_signature(fn)
+    _RUNTIME_VALIDATED = True
 
 
 def _swiglu_activation_value() -> int:
@@ -281,6 +361,24 @@ def _swiglu_activation_value() -> int:
         return int(ActivationType.Swiglu)
     except Exception:
         return 3
+
+
+def _require_moe_signature(fn) -> None:
+    required = {
+        "local_expert_offset",
+        "local_num_experts",
+        "routed_scaling_factor",
+        "routing_method_type",
+        "activation_type",
+        "norm_topk_prob",
+    }
+    available = set(inspect.signature(fn).parameters)
+    missing = sorted(required - available)
+    if missing:
+        raise RuntimeError(
+            "incompatible flashinfer.fused_moe.trtllm_fp8_block_scale_moe signature; "
+            "missing parameters: " + ", ".join(missing)
+        )
 
 
 def run(
@@ -296,8 +394,9 @@ def run(
     local_expert_offset,
     routed_scaling_factor,
 ):
-    _require_public_runtime()
     from flashinfer.fused_moe import trtllm_fp8_block_scale_moe
+
+    _require_public_runtime(trtllm_fp8_block_scale_moe)
 
     output = trtllm_fp8_block_scale_moe(
         routing_logits,
@@ -415,14 +514,10 @@ def build_definition(shape: MoeShape) -> Dict[str, Any]:
             ),
             "top_k": _tensor(None, "int32", "Number of selected experts per token."),
             "local_expert_offset": _tensor(
-                None,
-                "int32",
-                "Global expert id of local expert index 0.",
+                None, "int32", "Global expert id of local expert index 0."
             ),
             "routed_scaling_factor": _tensor(
-                None,
-                "float32",
-                "Scalar multiplier applied to selected routing probabilities.",
+                None, "float32", "Scalar multiplier applied to selected routing probabilities."
             ),
         },
         "outputs": {
@@ -463,9 +558,7 @@ def solution_name_for_definition(definition_name: str, *, multi_definition: bool
     return f"{SOLUTION_NAME}__{definition_name}"
 
 
-def build_solution(
-    definition: Dict[str, Any], *, multi_definition: bool = False
-) -> Dict[str, Any]:
+def build_solution(definition: Dict[str, Any], *, multi_definition: bool = False) -> Dict[str, Any]:
     solution_name = solution_name_for_definition(
         definition["name"], multi_definition=multi_definition
     )
@@ -476,10 +569,13 @@ def build_solution(
         "spec": {
             "language": "python",
             "target_hardware": ["cuda"],
+            "dependencies": ["flashinfer-python>=0.6.14"],
             "entry_point": "flashinfer_fp8_moe.py::run",
             "destination_passing_style": False,
         },
-        "sources": [{"path": "flashinfer_fp8_moe.py", "content": FLASHINFER_FP8_MOE_SOLUTION_SOURCE}],
+        "sources": [
+            {"path": "flashinfer_fp8_moe.py", "content": FLASHINFER_FP8_MOE_SOLUTION_SOURCE}
+        ],
         "description": (
             "Calls flashinfer.fused_moe.trtllm_fp8_block_scale_moe through the public API with "
             "SwiGLU activation and no private cubin parameters."
@@ -493,19 +589,36 @@ def _fp8_block_quant_1d(x_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     finfo = torch.finfo(torch.float8_e4m3fn)
     x_fp32 = x_bf16.to(torch.float32)
     x_fp8 = torch.empty_like(x_fp32, dtype=torch.float8_e4m3fn)
-    scales = torch.empty((seq_len, num_blocks), dtype=torch.float32)
+    scales = torch.empty((seq_len, num_blocks), dtype=torch.float32, device=x_bf16.device)
 
     for block_idx in range(num_blocks):
         col = slice(block_idx * BLOCK_SIZE, (block_idx + 1) * BLOCK_SIZE)
         block = x_fp32[:, col]
-        amax = torch.amax(torch.abs(block), dim=1).clamp(min=1e-12)
-        scale = amax / finfo.max
-        x_fp8[:, col] = (
-            (block / scale.unsqueeze(1)).clamp(finfo.min, finfo.max).to(torch.float8_e4m3fn)
-        )
+        amax = torch.amax(torch.abs(block), dim=1)
+        scale = torch.where(amax > 0, amax / finfo.max, torch.ones_like(amax))
+        x_fp8[:, col] = (block / scale.unsqueeze(1)).to(torch.float8_e4m3fn)
         scales[:, block_idx] = scale
 
     return x_fp8.contiguous(), scales.contiguous()
+
+
+def dequantize_fp8_block_1d(x_fp8: torch.Tensor, kernel_scales: torch.Tensor) -> torch.Tensor:
+    """Dequantize activations using the kernel's [hidden_blocks, tokens] scale layout."""
+    if x_fp8.ndim != 2 or kernel_scales.ndim != 2:
+        raise ValueError("activation and scale tensors must both be 2D")
+    seq_len, hidden_size = x_fp8.shape
+    if hidden_size % BLOCK_SIZE != 0:
+        raise ValueError(f"hidden_size must be divisible by {BLOCK_SIZE}")
+    expected_scale_shape = (hidden_size // BLOCK_SIZE, seq_len)
+    if tuple(kernel_scales.shape) != expected_scale_shape:
+        raise ValueError(
+            f"activation scales must have shape {expected_scale_shape}, "
+            f"got {tuple(kernel_scales.shape)}"
+        )
+    expanded = torch.repeat_interleave(
+        kernel_scales.to(torch.float32).transpose(0, 1), BLOCK_SIZE, dim=1
+    )
+    return x_fp8.to(torch.float32) * expanded
 
 
 def _fp8_block_quant_2d(x_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -515,22 +628,41 @@ def _fp8_block_quant_2d(x_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     finfo = torch.finfo(torch.float8_e4m3fn)
     x_fp32 = x_bf16.to(torch.float32).contiguous()
     x_fp8 = torch.empty_like(x_fp32, dtype=torch.float8_e4m3fn)
-    scales = torch.empty((*prefix, row_blocks, col_blocks), dtype=torch.float32)
+    scales = torch.empty(
+        (*prefix, row_blocks, col_blocks), dtype=torch.float32, device=x_bf16.device
+    )
 
     for row_block in range(row_blocks):
         row = slice(row_block * BLOCK_SIZE, (row_block + 1) * BLOCK_SIZE)
         for col_block in range(col_blocks):
             col = slice(col_block * BLOCK_SIZE, (col_block + 1) * BLOCK_SIZE)
             block = x_fp32[..., row, col]
-            amax = torch.amax(torch.abs(block), dim=(-1, -2)).clamp(min=1e-12)
-            x_fp8[..., row, col] = (
-                (block / amax.unsqueeze(-1).unsqueeze(-1) * finfo.max)
-                .clamp(finfo.min, finfo.max)
-                .to(torch.float8_e4m3fn)
+            amax = torch.amax(torch.abs(block), dim=(-1, -2))
+            scale = torch.where(amax > 0, amax / finfo.max, torch.ones_like(amax))
+            x_fp8[..., row, col] = (block / scale.unsqueeze(-1).unsqueeze(-1)).to(
+                torch.float8_e4m3fn
             )
-            scales[..., row_block, col_block] = amax / finfo.max
+            scales[..., row_block, col_block] = scale
 
     return x_fp8.contiguous(), scales.contiguous()
+
+
+def dequantize_fp8_block_2d(x_fp8: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Dequantize expert weights using [prefix..., row_blocks, col_blocks] scales."""
+    if x_fp8.ndim < 2:
+        raise ValueError("weight tensor must have at least two dimensions")
+    *prefix, rows, cols = x_fp8.shape
+    if rows % BLOCK_SIZE != 0 or cols % BLOCK_SIZE != 0:
+        raise ValueError(f"weight rows and columns must be divisible by {BLOCK_SIZE}")
+    expected_scale_shape = (*prefix, rows // BLOCK_SIZE, cols // BLOCK_SIZE)
+    if tuple(scales.shape) != expected_scale_shape:
+        raise ValueError(
+            f"weight scales must have shape {expected_scale_shape}, got {tuple(scales.shape)}"
+        )
+    expanded = torch.repeat_interleave(
+        torch.repeat_interleave(scales.to(torch.float32), BLOCK_SIZE, dim=-2), BLOCK_SIZE, dim=-1
+    )
+    return x_fp8.to(torch.float32) * expanded
 
 
 def build_workload_tensors(shape: MoeShape, seq_len: int, seed: int) -> Dict[str, torch.Tensor]:
@@ -547,19 +679,19 @@ def build_workload_tensors(shape: MoeShape, seq_len: int, seed: int) -> Dict[str
         routing_logits[:, local_start:local_end] += float(shape.routing_skew)
     routing_bias = torch.zeros(shape.num_experts, dtype=torch.bfloat16)
 
-    hidden_bf16 = WORKLOAD_RANDOM_AMPLITUDE * torch.randn(
+    hidden_bf16 = WORKLOAD_ACTIVATION_AMPLITUDE * torch.randn(
         seq_len, shape.hidden_size, dtype=torch.bfloat16, generator=generator
     )
     hidden_states, hidden_scale_seq = _fp8_block_quant_1d(hidden_bf16)
 
-    gemm1_bf16 = WORKLOAD_RANDOM_AMPLITUDE * torch.randn(
+    gemm1_bf16 = WORKLOAD_WEIGHT_AMPLITUDE * torch.randn(
         shape.num_local_experts,
         shape.gemm1_out_size,
         shape.hidden_size,
         dtype=torch.bfloat16,
         generator=generator,
     )
-    gemm2_bf16 = WORKLOAD_RANDOM_AMPLITUDE * torch.randn(
+    gemm2_bf16 = WORKLOAD_WEIGHT_AMPLITUDE * torch.randn(
         shape.num_local_experts,
         shape.hidden_size,
         shape.intermediate_size,
@@ -672,10 +804,7 @@ def create_trace_set_from_shapes(
             inputs.update(
                 {
                     "top_k": {"type": "scalar", "value": shape.top_k},
-                    "local_expert_offset": {
-                        "type": "scalar",
-                        "value": shape.local_expert_offset,
-                    },
+                    "local_expert_offset": {"type": "scalar", "value": shape.local_expert_offset},
                     "routed_scaling_factor": {
                         "type": "scalar",
                         "value": shape.routed_scaling_factor,
@@ -705,6 +834,13 @@ def create_trace_set_from_shapes(
             "num_workloads": sum(len(rows) for rows in workload_traces_by_definition.values()),
             "solution_base_name": SOLUTION_NAME,
             "model_sources": sorted({shape.model_source for shape in shapes}),
+            "coverage_dimensions": {
+                "seq_lens": sorted({seq_len for shape in shapes for seq_len in shape.seq_lens}),
+                "top_k": sorted({shape.top_k for shape in shapes}),
+                "num_local_experts": sorted({shape.num_local_experts for shape in shapes}),
+                "local_expert_offsets": sorted({shape.local_expert_offset for shape in shapes}),
+                "routing_skew": sorted({shape.routing_skew for shape in shapes}),
+            },
             "scope": [
                 "Fused FP8 block-scale MoE through the public FlashInfer API.",
                 "Coverage uses local-rank expert slices; it does not claim full TP/EP runtime validation.",
@@ -713,6 +849,7 @@ def create_trace_set_from_shapes(
             ],
             "notes": [
                 "Private cubin environment variables are rejected by the generated solution.",
+                "Inputs match the public FlashInfer MoE fixture: activations use 2.0*randn and weights use randn.",
             ],
         },
         root / "metadata" / "moe_matrix.json",
@@ -792,7 +929,9 @@ def list_benchmark_targets(
 
     targets: List[tuple[Dict[str, Any], Dict[str, Any]]] = []
     for definition in sorted(selected_definitions, key=lambda item: item["name"]):
-        for workload in sorted(workloads_by_definition[definition["name"]], key=lambda item: item["uuid"]):
+        for workload in sorted(
+            workloads_by_definition[definition["name"]], key=lambda item: item["uuid"]
+        ):
             targets.append((definition, workload))
     if workload_uuid is not None and not targets:
         raise ValueError(f"no workload uuid={workload_uuid!r} found")
