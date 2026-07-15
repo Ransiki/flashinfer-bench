@@ -22,14 +22,16 @@ Available presets:
 
 - `smoke`: one small correctness/perf sanity workload.
 - `correctness`: a small full-expert case plus two complementary EP slices.
-- `coverage`: 23 workloads covering token counts `1/16/64`, top-k `1/2/4/8`, balanced through
+- `coverage`: 24 workloads covering token counts `1/16/64`, top-k `1/2/4/8`, balanced through
   heavily skewed routing, local expert counts `1/2/4/8/16`, multiple offsets, and one representative
-  DeepSeek-V3/R1 and Qwen3-235B-A22B shape.
-- `nightly`: the coverage matrix plus model-sourced token counts through 256.
+  Qwen3-235B-A22B shape plus both default-routing and real DeepSeek-V3 routing variants.
+- `nightly`: 33 workloads: the coverage matrix plus model-sourced token counts through 256.
 
 Manual shape generation is still available by omitting `--preset` and passing `--seq-len`,
 `--hidden-size`, `--intermediate-size`, `--num-experts`, `--num-local-experts`, `--top-k`,
-`--local-expert-offset`, and `--routing-skew`.
+`--local-expert-offset`, and `--routing-skew`. DeepSeek-V3 routing additionally uses
+`--routing-method deepseek_v3`, `--n-group`, `--topk-group`, `--routing-bias-amplitude`, and
+`--routed-scaling-factor`.
 
 Run through `flashinfer-bench`:
 
@@ -87,7 +89,7 @@ The standalone path uses `flashinfer.testing.bench_gpu_time_with_cupti` with the
 This keeps the migration comparison focused on the data-model integration rather than timing
 method differences.
 
-Current scope is intentionally default-routing FP8 block-scale MoE through the public FlashInfer
-release and online cubin path. It validates the numerical contract of local EP slices, but does not
-run a distributed TP/EP process group. DeepSeekV3 sigmoid/grouped-top-k routing and private
-activation/cubin paths remain out of scope.
+Current scope covers default routing and DeepSeek-V3 sigmoid/correction-bias/grouped-top-k routing
+through the public FlashInfer release and online cubin path. It validates the numerical contract of
+local EP slices, but does not run a distributed TP/EP process group. Private activation/cubin paths
+remain out of scope.

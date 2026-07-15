@@ -35,7 +35,11 @@ class MoeShape:
     intermediate_size: int = 512
     local_expert_offset: int = 0
     routing_skew: float = 0.0
+    routing_bias_amplitude: float = 0.0
     routed_scaling_factor: float = 1.0
+    routing_method: str = "default"
+    n_group: Optional[int] = None
+    topk_group: Optional[int] = None
     model_tag: str = "synthetic"
     model_source: str = "synthetic smoke profile"
 
@@ -78,6 +82,24 @@ class MoeShape:
             raise ValueError(f"intermediate_size must be divisible by {BLOCK_SIZE}")
         if self.routed_scaling_factor <= 0:
             raise ValueError("routed_scaling_factor must be positive")
+        if self.routing_bias_amplitude < 0:
+            raise ValueError("routing_bias_amplitude must be non-negative")
+        if self.routing_method not in {"default", "deepseek_v3"}:
+            raise ValueError("routing_method must be 'default' or 'deepseek_v3'")
+        if self.routing_method == "default":
+            if self.n_group is not None or self.topk_group is not None:
+                raise ValueError("default routing does not accept grouped-routing parameters")
+        else:
+            if self.n_group is None or self.topk_group is None:
+                raise ValueError("deepseek_v3 routing requires n_group and topk_group")
+            if self.n_group <= 0 or self.num_experts % self.n_group != 0:
+                raise ValueError("n_group must divide num_experts")
+            if self.num_experts // self.n_group < 2:
+                raise ValueError("each DeepSeek expert group must contain at least two experts")
+            if self.topk_group <= 0 or self.topk_group > self.n_group:
+                raise ValueError("topk_group must be in [1, n_group]")
+            if self.top_k > self.topk_group * (self.num_experts // self.n_group):
+                raise ValueError("selected DeepSeek groups must contain at least top_k experts")
 
 
 DEEPSEEK_MODEL_SOURCE = (
@@ -181,6 +203,23 @@ PRESET_SHAPES: Dict[str, tuple[MoeShape, ...]] = {
             intermediate_size=2048,
             local_expert_offset=32,
             routing_skew=8.0,
+            routing_bias_amplitude=0.1,
+            routed_scaling_factor=2.5,
+            routing_method="deepseek_v3",
+            n_group=8,
+            topk_group=4,
+            model_tag="deepseek-v3-r1-routing-local-slice",
+            model_source=DEEPSEEK_MODEL_SOURCE,
+        ),
+        MoeShape(
+            seq_lens=(16,),
+            num_experts=256,
+            top_k=8,
+            num_local_experts=8,
+            hidden_size=7168,
+            intermediate_size=2048,
+            local_expert_offset=32,
+            routing_skew=8.0,
             model_tag="deepseek-v3-r1-local-slice",
             model_source=DEEPSEEK_MODEL_SOURCE,
         ),
@@ -199,6 +238,23 @@ PRESET_SHAPES: Dict[str, tuple[MoeShape, ...]] = {
     ),
     "nightly": SYNTHETIC_COVERAGE_SHAPES
     + (
+        MoeShape(
+            seq_lens=(1, 16, 64, 256),
+            num_experts=256,
+            top_k=8,
+            num_local_experts=8,
+            hidden_size=7168,
+            intermediate_size=2048,
+            local_expert_offset=32,
+            routing_skew=8.0,
+            routing_bias_amplitude=0.1,
+            routed_scaling_factor=2.5,
+            routing_method="deepseek_v3",
+            n_group=8,
+            topk_group=4,
+            model_tag="deepseek-v3-r1-routing-local-slice",
+            model_source=DEEPSEEK_MODEL_SOURCE,
+        ),
         MoeShape(
             seq_lens=(1, 16, 64, 256),
             num_experts=256,
@@ -228,9 +284,12 @@ PRESET_SHAPES: Dict[str, tuple[MoeShape, ...]] = {
 
 
 def definition_name(shape: MoeShape) -> str:
+    if shape.routing_method == "deepseek_v3":
+        routing = f"ds_routing_topk{shape.top_k}_ng{shape.n_group}_kg{shape.topk_group}"
+    else:
+        routing = f"default_routing_topk{shape.top_k}"
     return (
-        "moe_fp8_block_scale_default_routing"
-        f"_topk{shape.top_k}"
+        f"moe_fp8_block_scale_{routing}"
         f"_ne{shape.num_experts}"
         f"_e{shape.num_local_experts}"
         f"_h{shape.hidden_size}"
@@ -309,7 +368,97 @@ def run(
 """
 
 
-FLASHINFER_FP8_MOE_SOLUTION_SOURCE = r"""
+DEEPSEEK_REFERENCE_SOURCE = r"""
+from __future__ import annotations
+
+import torch
+
+
+def _expand_3d_scales(scales: torch.Tensor, dim1: int, dim2: int) -> torch.Tensor:
+    return (
+        torch.repeat_interleave(torch.repeat_interleave(scales, 128, dim=1), 128, dim=2)
+        .contiguous()[:, :dim1, :dim2]
+    )
+
+
+@torch.no_grad()
+def run(
+    routing_logits,
+    routing_bias,
+    hidden_states,
+    hidden_states_scale,
+    gemm1_weights,
+    gemm1_weights_scale,
+    gemm2_weights,
+    gemm2_weights_scale,
+    top_k,
+    n_group,
+    topk_group,
+    local_expert_offset,
+    routed_scaling_factor,
+):
+    seq_len, hidden_size = hidden_states.shape
+    num_local_experts, gemm1_out_size, _ = gemm1_weights.shape
+    intermediate_size = gemm1_out_size // 2
+    if gemm1_out_size != 2 * intermediate_size:
+        raise ValueError("SwiGLU reference requires gemm1_out_size == 2 * intermediate_size")
+
+    hidden_scale = hidden_states_scale.to(torch.float32).transpose(0, 1).contiguous()
+    hidden_scale = torch.repeat_interleave(hidden_scale, 128, dim=1)[:, :hidden_size]
+    hidden = hidden_states.to(torch.float32) * hidden_scale
+
+    gemm1_scale = _expand_3d_scales(gemm1_weights_scale.to(torch.float32), gemm1_out_size, hidden_size)
+    gemm1 = gemm1_weights.to(torch.float32) * gemm1_scale
+    gemm2_scale = _expand_3d_scales(gemm2_weights_scale.to(torch.float32), hidden_size, intermediate_size)
+    gemm2 = gemm2_weights.to(torch.float32) * gemm2_scale
+
+    num_experts = routing_logits.shape[1]
+    scores = torch.sigmoid(routing_logits.to(torch.float32))
+    scores_with_bias = scores + routing_bias.to(torch.float32).reshape(1, -1)
+    group_size = num_experts // int(n_group)
+    grouped = scores_with_bias.view(seq_len, int(n_group), group_size)
+    group_scores = torch.topk(grouped, k=2, dim=2, largest=True, sorted=False).values.sum(dim=2)
+    selected_groups = torch.topk(
+        group_scores, k=int(topk_group), dim=1, largest=True, sorted=False
+    ).indices
+    group_mask = torch.zeros_like(group_scores)
+    group_mask.scatter_(1, selected_groups, 1.0)
+    expert_mask = group_mask.unsqueeze(2).expand_as(grouped).reshape(seq_len, num_experts)
+    pruned = scores_with_bias.masked_fill(expert_mask == 0, torch.finfo(torch.float32).min)
+    expert_idx = torch.topk(
+        pruned, k=int(top_k), dim=1, largest=True, sorted=False
+    ).indices
+
+    selected_mask = torch.zeros_like(scores)
+    selected_mask.scatter_(1, expert_idx, 1.0)
+    raw_weights = scores * selected_mask
+    normalized_weights = raw_weights / (raw_weights.sum(dim=1, keepdim=True) + 1e-20)
+    weights = normalized_weights.gather(1, expert_idx) * float(routed_scaling_factor)
+
+    output = torch.zeros((seq_len, hidden_size), dtype=torch.float32, device=hidden_states.device)
+    local_start = int(local_expert_offset)
+    for local_expert in range(num_local_experts):
+        global_expert = local_start + local_expert
+        selected = expert_idx == global_expert
+        token_mask = selected.any(dim=1)
+        if not token_mask.any():
+            continue
+        token_idx = torch.nonzero(token_mask, as_tuple=False).flatten()
+        hidden_e = hidden.index_select(0, token_idx)
+        fc1 = hidden_e.matmul(gemm1[local_expert].transpose(0, 1))
+        x1, x2 = fc1[:, :intermediate_size], fc1[:, intermediate_size:]
+        activated = torch.nn.functional.silu(x2) * x1
+        expert_out = activated.matmul(gemm2[local_expert].transpose(0, 1))
+        slot_weights = weights.index_select(0, token_idx)
+        slot_mask = selected.index_select(0, token_idx).to(slot_weights.dtype)
+        expert_weight = (slot_weights * slot_mask).sum(dim=1)
+        output.index_add_(0, token_idx, expert_out * expert_weight.unsqueeze(1))
+
+    return output.to(torch.bfloat16)
+"""
+
+
+FLASHINFER_FP8_MOE_SOLUTION_PREAMBLE = r"""
 from __future__ import annotations
 
 import os
@@ -379,6 +528,10 @@ def _require_moe_signature(fn) -> None:
             "incompatible flashinfer.fused_moe.trtllm_fp8_block_scale_moe signature; "
             "missing parameters: " + ", ".join(missing)
         )
+"""
+
+
+FLASHINFER_FP8_MOE_DEFAULT_RUN_SOURCE = r"""
 
 
 def run(
@@ -430,6 +583,66 @@ def run(
 """
 
 
+FLASHINFER_FP8_MOE_DEEPSEEK_RUN_SOURCE = r"""
+def run(
+    routing_logits,
+    routing_bias,
+    hidden_states,
+    hidden_states_scale,
+    gemm1_weights,
+    gemm1_weights_scale,
+    gemm2_weights,
+    gemm2_weights_scale,
+    top_k,
+    n_group,
+    topk_group,
+    local_expert_offset,
+    routed_scaling_factor,
+):
+    from flashinfer.fused_moe import trtllm_fp8_block_scale_moe
+
+    _require_public_runtime(trtllm_fp8_block_scale_moe)
+
+    output = trtllm_fp8_block_scale_moe(
+        routing_logits,
+        routing_bias,
+        hidden_states,
+        hidden_states_scale,
+        gemm1_weights,
+        gemm1_weights_scale,
+        gemm2_weights,
+        gemm2_weights_scale,
+        num_experts=int(routing_logits.shape[1]),
+        top_k=int(top_k),
+        n_group=int(n_group),
+        topk_group=int(topk_group),
+        intermediate_size=int(gemm2_weights.shape[2]),
+        local_expert_offset=int(local_expert_offset),
+        local_num_experts=int(gemm1_weights.shape[0]),
+        routed_scaling_factor=float(routed_scaling_factor),
+        routing_method_type=2,
+        use_shuffled_weight=False,
+        weight_layout=0,
+        do_finalize=True,
+        enable_pdl=None,
+        tune_max_num_tokens=8192,
+        activation_type=_swiglu_activation_value(),
+        norm_topk_prob=True,
+    )
+    if isinstance(output, (list, tuple)):
+        return output[0]
+    return output
+"""
+
+
+FLASHINFER_FP8_MOE_SOLUTION_SOURCE = (
+    FLASHINFER_FP8_MOE_SOLUTION_PREAMBLE + FLASHINFER_FP8_MOE_DEFAULT_RUN_SOURCE
+)
+FLASHINFER_FP8_MOE_DEEPSEEK_SOLUTION_SOURCE = (
+    FLASHINFER_FP8_MOE_SOLUTION_PREAMBLE + FLASHINFER_FP8_MOE_DEEPSEEK_RUN_SOURCE
+)
+
+
 def _axis_const(value: int, description: str) -> Dict[str, Any]:
     return {"type": "const", "value": value, "description": description}
 
@@ -447,7 +660,7 @@ def _tensor(shape: Optional[List[str]], dtype: str, description: str = "") -> Di
 
 def build_definition(shape: MoeShape) -> Dict[str, Any]:
     shape.validate()
-    return {
+    definition = {
         "name": definition_name(shape),
         "op_type": "moe",
         "axes": {
@@ -550,6 +763,49 @@ def build_definition(shape: MoeShape) -> Dict[str, Any]:
             "num_gemm1_out_blocks * 128 == gemm1_out_size",
         ],
     }
+    if shape.routing_method == "deepseek_v3":
+        definition["axes"]["n_group"] = _axis_const(
+            int(shape.n_group), "Number of expert groups for DeepSeek routing."
+        )
+        definition["axes"]["topk_group"] = _axis_const(
+            int(shape.topk_group), "Number of expert groups retained per token."
+        )
+        reordered_inputs: Dict[str, Dict[str, Any]] = {}
+        for name, spec in definition["inputs"].items():
+            if name == "local_expert_offset":
+                reordered_inputs["n_group"] = _tensor(
+                    None, "int32", "Number of expert groups for grouped routing."
+                )
+                reordered_inputs["topk_group"] = _tensor(
+                    None, "int32", "Number of groups retained before global top-k."
+                )
+            reordered_inputs[name] = spec
+        definition["inputs"] = reordered_inputs
+        definition["reference"] = DEEPSEEK_REFERENCE_SOURCE
+        definition["tags"] = [
+            "routing:deepseek_v3" if tag == "routing:default" else tag for tag in definition["tags"]
+        ]
+        definition["description"] = (
+            "FlashInfer FP8 block-scale MoE benchmark using DeepSeek-V3 sigmoid, "
+            "correction-bias, and grouped top-k routing through the public API."
+        )
+        definition["outputs"]["output"][
+            "description"
+        ] = "Final local MoE output after DeepSeek-V3 routing, SwiGLU, and expert projection."
+        definition["inputs"]["routing_logits"][
+            "description"
+        ] = "Routing logits consumed by sigmoid before grouped expert selection."
+        definition["inputs"]["routing_bias"][
+            "description"
+        ] = "Per-expert correction bias used for DeepSeek grouped expert selection."
+        definition["constraints"].extend(
+            [
+                "num_experts % n_group == 0",
+                "topk_group <= n_group",
+                "top_k <= topk_group * (num_experts // n_group)",
+            ]
+        )
+    return definition
 
 
 def solution_name_for_definition(definition_name: str, *, multi_definition: bool) -> str:
@@ -562,6 +818,12 @@ def build_solution(definition: Dict[str, Any], *, multi_definition: bool = False
     solution_name = solution_name_for_definition(
         definition["name"], multi_definition=multi_definition
     )
+    is_deepseek = "ds_routing" in definition["name"]
+    source = (
+        FLASHINFER_FP8_MOE_DEEPSEEK_SOLUTION_SOURCE
+        if is_deepseek
+        else FLASHINFER_FP8_MOE_SOLUTION_SOURCE
+    )
     return {
         "name": solution_name,
         "definition": definition["name"],
@@ -573,12 +835,11 @@ def build_solution(definition: Dict[str, Any], *, multi_definition: bool = False
             "entry_point": "flashinfer_fp8_moe.py::run",
             "destination_passing_style": False,
         },
-        "sources": [
-            {"path": "flashinfer_fp8_moe.py", "content": FLASHINFER_FP8_MOE_SOLUTION_SOURCE}
-        ],
+        "sources": [{"path": "flashinfer_fp8_moe.py", "content": source}],
         "description": (
             "Calls flashinfer.fused_moe.trtllm_fp8_block_scale_moe through the public API with "
-            "SwiGLU activation and no private cubin parameters."
+            f"{'DeepSeek-V3 grouped' if is_deepseek else 'default'} routing, SwiGLU activation, "
+            "and no private cubin parameters."
         ),
     }
 
@@ -677,7 +938,12 @@ def build_workload_tensors(shape: MoeShape, seq_len: int, seed: int) -> Dict[str
         local_start = shape.local_expert_offset
         local_end = local_start + shape.num_local_experts
         routing_logits[:, local_start:local_end] += float(shape.routing_skew)
-    routing_bias = torch.zeros(shape.num_experts, dtype=torch.bfloat16)
+    if shape.routing_bias_amplitude:
+        routing_bias = shape.routing_bias_amplitude * torch.randn(
+            shape.num_experts, dtype=torch.bfloat16, generator=generator
+        )
+    else:
+        routing_bias = torch.zeros(shape.num_experts, dtype=torch.bfloat16)
 
     hidden_bf16 = WORKLOAD_ACTIVATION_AMPLITUDE * torch.randn(
         seq_len, shape.hidden_size, dtype=torch.bfloat16, generator=generator
@@ -811,6 +1077,9 @@ def create_trace_set_from_shapes(
                     },
                 }
             )
+            if shape.routing_method == "deepseek_v3":
+                inputs["n_group"] = {"type": "scalar", "value": shape.n_group}
+                inputs["topk_group"] = {"type": "scalar", "value": shape.topk_group}
             workload = {
                 "axes": {"seq_len": seq_len},
                 "inputs": inputs,
@@ -818,6 +1087,8 @@ def create_trace_set_from_shapes(
                 "tags": [
                     f"local_expert_offset:{shape.local_expert_offset}",
                     f"routing_skew:{shape.routing_skew:g}",
+                    f"routing_bias_amplitude:{shape.routing_bias_amplitude:g}",
+                    f"routing_method:{shape.routing_method}",
                     f"routed_scaling_factor:{shape.routed_scaling_factor:g}",
                     f"model:{shape.model_tag}",
                 ],
@@ -840,12 +1111,17 @@ def create_trace_set_from_shapes(
                 "num_local_experts": sorted({shape.num_local_experts for shape in shapes}),
                 "local_expert_offsets": sorted({shape.local_expert_offset for shape in shapes}),
                 "routing_skew": sorted({shape.routing_skew for shape in shapes}),
+                "routing_methods": sorted({shape.routing_method for shape in shapes}),
+                "n_group": sorted({shape.n_group for shape in shapes if shape.n_group is not None}),
+                "topk_group": sorted(
+                    {shape.topk_group for shape in shapes if shape.topk_group is not None}
+                ),
             },
             "scope": [
                 "Fused FP8 block-scale MoE through the public FlashInfer API.",
                 "Coverage uses local-rank expert slices; it does not claim full TP/EP runtime validation.",
-                "Coverage uses default routing with skewed logits to exercise local experts.",
-                "DeepSeekV3 routing, grouped top-k routing, and routed_scaling_factor=2.5 are follow-up coverage.",
+                "Coverage includes default routing and DeepSeek-V3 sigmoid/grouped top-k routing.",
+                "DeepSeek-V3 coverage uses non-zero correction bias and routed_scaling_factor=2.5.",
             ],
             "notes": [
                 "Private cubin environment variables are rejected by the generated solution.",

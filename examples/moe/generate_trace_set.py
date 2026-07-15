@@ -30,6 +30,11 @@ def main() -> None:
     parser.add_argument("--num-local-experts", type=int, default=8)
     parser.add_argument("--local-expert-offset", type=int, default=0)
     parser.add_argument("--routing-skew", type=float, default=0.0)
+    parser.add_argument("--routing-bias-amplitude", type=float, default=0.0)
+    parser.add_argument("--routing-method", choices=("default", "deepseek_v3"), default="default")
+    parser.add_argument("--n-group", type=int)
+    parser.add_argument("--topk-group", type=int)
+    parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
     parser.add_argument("--hidden-size", type=int, default=1024)
     parser.add_argument("--intermediate-size", type=int, default=512)
     parser.add_argument("--seed", type=int, default=0)
@@ -43,7 +48,9 @@ def main() -> None:
 
     if args.preset:
         shapes = [shape for name in args.preset for shape in PRESET_SHAPES[name]]
-        out = create_trace_set_from_shapes(args.out, shapes, seed=args.seed, overwrite=args.overwrite)
+        out = create_trace_set_from_shapes(
+            args.out, shapes, seed=args.seed, overwrite=args.overwrite
+        )
         print(out)
         return
 
@@ -54,6 +61,11 @@ def main() -> None:
         num_local_experts=args.num_local_experts,
         local_expert_offset=args.local_expert_offset,
         routing_skew=args.routing_skew,
+        routing_bias_amplitude=args.routing_bias_amplitude,
+        routing_method=args.routing_method,
+        n_group=args.n_group,
+        topk_group=args.topk_group,
+        routed_scaling_factor=args.routed_scaling_factor,
         hidden_size=args.hidden_size,
         intermediate_size=args.intermediate_size,
     )

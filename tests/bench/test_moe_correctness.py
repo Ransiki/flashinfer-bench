@@ -11,6 +11,8 @@ from examples.moe.common import (
     _fp8_block_quant_1d,
     _fp8_block_quant_2d,
     build_workload_tensors,
+    build_definition,
+    build_solution,
     dequantize_fp8_block_1d,
     dequantize_fp8_block_2d,
 )
@@ -105,12 +107,75 @@ def test_coverage_preset_sweeps_core_dimensions():
     assert {"deepseek-v3-r1-local-slice", "qwen3-235b-a22b-local-slice"}.issubset(
         {shape.model_tag for shape in shapes}
     )
+    assert any(
+        shape.routing_method == "deepseek_v3"
+        and shape.n_group == 8
+        and shape.topk_group == 4
+        and shape.routed_scaling_factor == 2.5
+        for shape in shapes
+    )
     assert all(shape.top_k < shape.num_experts for shape in shapes)
 
 
 def test_moe_shape_rejects_top_k_equal_to_num_experts():
     with pytest.raises(ValueError, match="top_k"):
         MoeShape(num_experts=8, top_k=8).validate()
+
+
+def test_deepseek_routing_definition_and_solution_match_public_api():
+    shape = MoeShape(
+        seq_lens=(2,),
+        num_experts=8,
+        top_k=2,
+        num_local_experts=4,
+        hidden_size=BLOCK_SIZE,
+        intermediate_size=BLOCK_SIZE,
+        routing_bias_amplitude=0.1,
+        routed_scaling_factor=2.5,
+        routing_method="deepseek_v3",
+        n_group=2,
+        topk_group=1,
+    )
+
+    definition = build_definition(shape)
+    solution = build_solution(definition)
+    reference = definition["reference"]
+    source = solution["sources"][0]["content"]
+
+    assert "ds_routing_topk2_ng2_kg1" in definition["name"]
+    assert list(definition["inputs"])[-5:] == [
+        "top_k",
+        "n_group",
+        "topk_group",
+        "local_expert_offset",
+        "routed_scaling_factor",
+    ]
+    assert "torch.sigmoid" in reference
+    assert "group_scores" in reference
+    assert "routing_method_type=2" in source
+    assert "norm_topk_prob=True" in source
+    assert "n_group=int(n_group)" in source
+
+
+def test_deepseek_routing_workload_has_nonzero_bias():
+    shape = MoeShape(
+        seq_lens=(2,),
+        num_experts=8,
+        top_k=2,
+        num_local_experts=4,
+        hidden_size=BLOCK_SIZE,
+        intermediate_size=BLOCK_SIZE,
+        routing_bias_amplitude=0.1,
+        routed_scaling_factor=2.5,
+        routing_method="deepseek_v3",
+        n_group=2,
+        topk_group=1,
+    )
+
+    tensors = build_workload_tensors(shape, seq_len=2, seed=0)
+
+    assert torch.count_nonzero(tensors["routing_bias"]).item() > 0
+    assert tensors["routing_bias"].dtype == torch.bfloat16
 
 
 @pytest.mark.requires_torch_cuda
