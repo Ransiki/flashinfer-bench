@@ -1,4 +1,4 @@
-"""Helpers for public FlashInfer FP8 block-scale MoE benchmarks.
+"""Helpers for public FlashInfer low-precision MoE benchmarks.
 
 This module deliberately avoids importing ``flashinfer`` or ``flashinfer_bench``.  The generated
 trace-set is plain FlashInfer-Trace JSON plus safetensors payloads, so it is portable and does not
@@ -17,8 +17,19 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 import safetensors.torch
 import torch
 
+from examples.moe.w4a8 import (
+    W4A8_CUTLASS_SOLUTION_NAME,
+    W4A8_QUANTIZATION,
+    W4A8_SOLUTION_NAME,
+    build_w4a8_cutlass_solution,
+    build_w4a8_definition,
+    build_w4a8_solution,
+    build_w4a8_workload_tensors,
+)
+
 
 BLOCK_SIZE = 128
+FP8_QUANTIZATION = "fp8_block_scale"
 WORKLOAD_ACTIVATION_AMPLITUDE = 2.0
 WORKLOAD_WEIGHT_AMPLITUDE = 1.0
 SOLUTION_NAME = "flashinfer_fp8_block_scale_moe"
@@ -40,6 +51,7 @@ class MoeShape:
     routing_method: str = "default"
     n_group: Optional[int] = None
     topk_group: Optional[int] = None
+    quantization: str = FP8_QUANTIZATION
     model_tag: str = "synthetic"
     model_source: str = "synthetic smoke profile"
 
@@ -86,6 +98,8 @@ class MoeShape:
             raise ValueError("routing_bias_amplitude must be non-negative")
         if self.routing_method not in {"default", "deepseek_v3"}:
             raise ValueError("routing_method must be 'default' or 'deepseek_v3'")
+        if self.quantization not in {FP8_QUANTIZATION, W4A8_QUANTIZATION}:
+            raise ValueError(f"quantization must be {FP8_QUANTIZATION!r} or {W4A8_QUANTIZATION!r}")
         if self.routing_method == "default":
             if self.n_group is not None or self.topk_group is not None:
                 raise ValueError("default routing does not accept grouped-routing parameters")
@@ -280,6 +294,39 @@ PRESET_SHAPES: Dict[str, tuple[MoeShape, ...]] = {
             model_source=QWEN_MODEL_SOURCE,
         ),
     ),
+    "w4a8-smoke": (
+        MoeShape(
+            quantization=W4A8_QUANTIZATION,
+            model_tag="synthetic-w4a8-smoke",
+            model_source="synthetic MXFP4 x MXFP8 smoke profile",
+        ),
+    ),
+    "w4a8": (
+        MoeShape(
+            seq_lens=(1, 16, 64),
+            quantization=W4A8_QUANTIZATION,
+            model_tag="synthetic-w4a8-coverage",
+            model_source="synthetic MXFP4 x MXFP8 token-count coverage profile",
+        ),
+        MoeShape(
+            seq_lens=(16,),
+            num_experts=256,
+            top_k=8,
+            num_local_experts=8,
+            hidden_size=7168,
+            intermediate_size=2048,
+            local_expert_offset=32,
+            routing_skew=8.0,
+            routing_bias_amplitude=0.1,
+            routed_scaling_factor=2.5,
+            routing_method="deepseek_v3",
+            n_group=8,
+            topk_group=4,
+            quantization=W4A8_QUANTIZATION,
+            model_tag="deepseek-v3-r1-w4a8-routing-local-slice",
+            model_source=DEEPSEEK_MODEL_SOURCE,
+        ),
+    ),
 }
 
 
@@ -288,8 +335,11 @@ def definition_name(shape: MoeShape) -> str:
         routing = f"ds_routing_topk{shape.top_k}_ng{shape.n_group}_kg{shape.topk_group}"
     else:
         routing = f"default_routing_topk{shape.top_k}"
+    quantization = (
+        "w4a8_mxfp4_mxfp8" if shape.quantization == W4A8_QUANTIZATION else "fp8_block_scale"
+    )
     return (
-        f"moe_fp8_block_scale_{routing}"
+        f"moe_{quantization}_{routing}"
         f"_ne{shape.num_experts}"
         f"_e{shape.num_local_experts}"
         f"_h{shape.hidden_size}"
@@ -660,6 +710,8 @@ def _tensor(shape: Optional[List[str]], dtype: str, description: str = "") -> Di
 
 def build_definition(shape: MoeShape) -> Dict[str, Any]:
     shape.validate()
+    if shape.quantization == W4A8_QUANTIZATION:
+        return build_w4a8_definition(shape, definition_name(shape))
     definition = {
         "name": definition_name(shape),
         "op_type": "moe",
@@ -815,6 +867,8 @@ def solution_name_for_definition(definition_name: str, *, multi_definition: bool
 
 
 def build_solution(definition: Dict[str, Any], *, multi_definition: bool = False) -> Dict[str, Any]:
+    if "w4a8_mxfp4_mxfp8" in definition["name"]:
+        return build_w4a8_solution(definition, multi_definition=multi_definition)
     solution_name = solution_name_for_definition(
         definition["name"], multi_definition=multi_definition
     )
@@ -842,6 +896,15 @@ def build_solution(definition: Dict[str, Any], *, multi_definition: bool = False
             "and no private cubin parameters."
         ),
     }
+
+
+def build_solutions(
+    definition: Dict[str, Any], *, multi_definition: bool = False
+) -> List[Dict[str, Any]]:
+    primary = build_solution(definition, multi_definition=multi_definition)
+    if "w4a8_mxfp4_mxfp8" not in definition["name"]:
+        return [primary]
+    return [primary, build_w4a8_cutlass_solution(definition, multi_definition=multi_definition)]
 
 
 def _fp8_block_quant_1d(x_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -926,8 +989,12 @@ def dequantize_fp8_block_2d(x_fp8: torch.Tensor, scales: torch.Tensor) -> torch.
     return x_fp8.to(torch.float32) * expanded
 
 
-def build_workload_tensors(shape: MoeShape, seq_len: int, seed: int) -> Dict[str, torch.Tensor]:
+def build_workload_tensors(
+    shape: MoeShape, seq_len: int, seed: int, *, quantization_device: str = "cuda:0"
+) -> Dict[str, torch.Tensor]:
     shape.validate()
+    if shape.quantization == W4A8_QUANTIZATION:
+        return build_w4a8_workload_tensors(shape, seq_len, seed, device=quantization_device)
     generator = torch.Generator(device="cpu")
     generator.manual_seed(seed)
 
@@ -1001,13 +1068,25 @@ def _workload_uuid(def_name: str, shape: MoeShape, seq_len: int, seed: int) -> s
 
 
 def create_trace_set(
-    root: Path, shape: MoeShape, *, seed: int = 0, overwrite: bool = False
+    root: Path,
+    shape: MoeShape,
+    *,
+    seed: int = 0,
+    overwrite: bool = False,
+    quantization_device: str = "cuda:0",
 ) -> Path:
-    return create_trace_set_from_shapes(root, [shape], seed=seed, overwrite=overwrite)
+    return create_trace_set_from_shapes(
+        root, [shape], seed=seed, overwrite=overwrite, quantization_device=quantization_device
+    )
 
 
 def create_trace_set_from_shapes(
-    root: Path, shapes: Iterable[MoeShape], *, seed: int = 0, overwrite: bool = False
+    root: Path,
+    shapes: Iterable[MoeShape],
+    *,
+    seed: int = 0,
+    overwrite: bool = False,
+    quantization_device: str = "cuda:0",
 ) -> Path:
     shapes = tuple(shapes)
     if not shapes:
@@ -1032,18 +1111,19 @@ def create_trace_set_from_shapes(
 
     for shape in shapes:
         definition = build_definition(shape)
-        solution = build_solution(definition, multi_definition=multi_definition)
+        solutions = build_solutions(definition, multi_definition=multi_definition)
         if definition["name"] not in seen_definitions:
             write_json(definition, root / "definitions" / "moe" / f"{definition['name']}.json")
-            write_json(
-                solution,
-                root
-                / "solutions"
-                / solution["author"]
-                / "moe"
-                / definition["name"]
-                / f"{solution['name']}.json",
-            )
+            for solution in solutions:
+                write_json(
+                    solution,
+                    root
+                    / "solutions"
+                    / solution["author"]
+                    / "moe"
+                    / definition["name"]
+                    / f"{solution['name']}.json",
+                )
             seen_definitions.add(definition["name"])
 
         workload_traces = workload_traces_by_definition.setdefault(definition["name"], [])
@@ -1060,7 +1140,9 @@ def create_trace_set_from_shapes(
             )
             blob_abs = root / blob_rel
             blob_abs.parent.mkdir(parents=True, exist_ok=True)
-            tensors = build_workload_tensors(shape, seq_len=seq_len, seed=workload_seed)
+            tensors = build_workload_tensors(
+                shape, seq_len=seq_len, seed=workload_seed, quantization_device=quantization_device
+            )
             safetensors.torch.save_file(tensors, blob_abs)
 
             inputs: Dict[str, Dict[str, Any]] = {
@@ -1089,6 +1171,7 @@ def create_trace_set_from_shapes(
                     f"routing_skew:{shape.routing_skew:g}",
                     f"routing_bias_amplitude:{shape.routing_bias_amplitude:g}",
                     f"routing_method:{shape.routing_method}",
+                    f"quantization:{shape.quantization}",
                     f"routed_scaling_factor:{shape.routed_scaling_factor:g}",
                     f"model:{shape.model_tag}",
                 ],
@@ -1098,12 +1181,26 @@ def create_trace_set_from_shapes(
     for definition_name_, rows in workload_traces_by_definition.items():
         write_jsonl(rows, root / "workloads" / "moe" / f"{definition_name_}.jsonl")
 
+    solution_base_names = sorted(
+        {
+            name
+            for shape in shapes
+            for name in (
+                (W4A8_SOLUTION_NAME, W4A8_CUTLASS_SOLUTION_NAME)
+                if shape.quantization == W4A8_QUANTIZATION
+                else (SOLUTION_NAME,)
+            )
+        }
+    )
     write_json(
         {
             "presets": sorted(PRESET_SHAPES.keys()),
             "definitions": sorted(workload_traces_by_definition.keys()),
             "num_workloads": sum(len(rows) for rows in workload_traces_by_definition.values()),
-            "solution_base_name": SOLUTION_NAME,
+            "solution_base_name": (
+                solution_base_names[0] if len(solution_base_names) == 1 else "multiple"
+            ),
+            "solution_base_names": solution_base_names,
             "model_sources": sorted({shape.model_source for shape in shapes}),
             "coverage_dimensions": {
                 "seq_lens": sorted({seq_len for shape in shapes for seq_len in shape.seq_lens}),
@@ -1112,13 +1209,14 @@ def create_trace_set_from_shapes(
                 "local_expert_offsets": sorted({shape.local_expert_offset for shape in shapes}),
                 "routing_skew": sorted({shape.routing_skew for shape in shapes}),
                 "routing_methods": sorted({shape.routing_method for shape in shapes}),
+                "quantization": sorted({shape.quantization for shape in shapes}),
                 "n_group": sorted({shape.n_group for shape in shapes if shape.n_group is not None}),
                 "topk_group": sorted(
                     {shape.topk_group for shape in shapes if shape.topk_group is not None}
                 ),
             },
             "scope": [
-                "Fused FP8 block-scale MoE through the public FlashInfer API.",
+                "Fused FP8 block-scale and W4A8 MXFP4 x MXFP8 MoE through public FlashInfer APIs.",
                 "Coverage uses local-rank expert slices; it does not claim full TP/EP runtime validation.",
                 "Coverage includes default routing and DeepSeek-V3 sigmoid/grouped top-k routing.",
                 "DeepSeek-V3 coverage uses non-zero correction bias and routed_scaling_factor=2.5.",
@@ -1156,7 +1254,11 @@ def _select_definition(root: Path, name: Optional[str]) -> Dict[str, Any]:
     candidates = [
         definition
         for definition in definitions.values()
-        if definition["op_type"] == "moe" and "moe_fp8_block_scale" in definition["name"]
+        if definition["op_type"] == "moe"
+        and (
+            "moe_fp8_block_scale" in definition["name"]
+            or "moe_w4a8_mxfp4_mxfp8" in definition["name"]
+        )
     ]
     if len(candidates) != 1:
         raise ValueError(f"expected one MoE definition, found {len(candidates)}")
@@ -1189,7 +1291,11 @@ def list_benchmark_targets(
         selected_definitions = [
             definition
             for definition in definitions.values()
-            if definition["op_type"] == "moe" and "moe_fp8_block_scale" in definition["name"]
+            if definition["op_type"] == "moe"
+            and (
+                "moe_fp8_block_scale" in definition["name"]
+                or "moe_w4a8_mxfp4_mxfp8" in definition["name"]
+            )
         ]
 
     workloads_by_definition: Dict[str, List[Dict[str, Any]]] = {
@@ -1236,6 +1342,7 @@ def _load_inputs(
 
 
 _FLASHINFER_RUN: Optional[Callable[..., torch.Tensor]] = None
+_GENERATED_SOLUTION_RUNS: Dict[str, Callable[..., torch.Tensor]] = {}
 
 
 def flashinfer_fp8_moe_run(*args: Any) -> torch.Tensor:
@@ -1247,6 +1354,58 @@ def flashinfer_fp8_moe_run(*args: Any) -> torch.Tensor:
     return _FLASHINFER_RUN(*args)
 
 
+def _load_solutions(root: Path, definition_name: str) -> List[Dict[str, Any]]:
+    solutions = []
+    for path in sorted((root / "solutions").rglob("*.json")):
+        solution = _load_json(path)
+        if solution["definition"] == definition_name:
+            solutions.append(solution)
+    return solutions
+
+
+def _select_solution(
+    root: Path, definition: Dict[str, Any], requested_name: Optional[str]
+) -> Dict[str, Any]:
+    solutions = _load_solutions(root, definition["name"])
+    if requested_name is not None:
+        matches = [
+            solution
+            for solution in solutions
+            if solution["name"] == requested_name
+            or solution["name"].startswith(f"{requested_name}__")
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"expected one solution matching {requested_name!r} for "
+                f"{definition['name']}, found {len(matches)}"
+            )
+        return matches[0]
+    preferred_base = (
+        W4A8_SOLUTION_NAME if "w4a8_mxfp4_mxfp8" in definition["name"] else SOLUTION_NAME
+    )
+    matches = [
+        solution
+        for solution in solutions
+        if solution["name"] == preferred_base or solution["name"].startswith(f"{preferred_base}__")
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"expected one default solution for {definition['name']}, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def flashinfer_moe_run(solution: Dict[str, Any], *args: Any) -> torch.Tensor:
+    key = solution["name"]
+    run = _GENERATED_SOLUTION_RUNS.get(key)
+    if run is None:
+        namespace: Dict[str, Any] = {}
+        exec(solution["sources"][0]["content"], namespace)
+        run = namespace["run"]
+        _GENERATED_SOLUTION_RUNS[key] = run
+    return run(*args)
+
+
 def time_flashinfer_fp8_moe(
     trace_set_path: Path,
     *,
@@ -1256,6 +1415,7 @@ def time_flashinfer_fp8_moe(
     warmup_runs: int = 10,
     iterations: int = 50,
     repeats: int = 5,
+    solution_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for the public FlashInfer MoE standalone benchmark")
@@ -1276,6 +1436,7 @@ def time_flashinfer_fp8_moe(
         warmup_runs=warmup_runs,
         iterations=iterations,
         repeats=repeats,
+        solution_name=solution_name,
     )
 
 
@@ -1288,12 +1449,14 @@ def _time_flashinfer_fp8_moe_target(
     warmup_runs: int,
     iterations: int,
     repeats: int,
+    solution_name: Optional[str],
 ) -> Dict[str, Any]:
     inputs = _load_inputs(root, definition, workload, device)
+    solution = _select_solution(root, definition, solution_name)
 
     def one_call(*call_inputs: Any) -> None:
         with torch.no_grad():
-            flashinfer_fp8_moe_run(*call_inputs)
+            flashinfer_moe_run(solution, *call_inputs)
 
     for _ in range(warmup_runs):
         one_call(*inputs)
@@ -1316,7 +1479,7 @@ def _time_flashinfer_fp8_moe_target(
     return {
         "definition": definition["name"],
         "workload_uuid": workload["uuid"],
-        "solution": f"{SOLUTION_NAME}_standalone",
+        "solution": f"{solution['name']}_standalone",
         "latency_ms": statistics.median(latencies),
         "latencies_ms": latencies,
         "warmup_runs": warmup_runs,
@@ -1335,6 +1498,7 @@ def time_all_flashinfer_fp8_moe(
     warmup_runs: int = 10,
     iterations: int = 50,
     repeats: int = 1,
+    solution_name: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for the public FlashInfer MoE standalone benchmark")
@@ -1352,6 +1516,7 @@ def time_all_flashinfer_fp8_moe(
             warmup_runs=warmup_runs,
             iterations=iterations,
             repeats=repeats,
+            solution_name=solution_name,
         )
         for definition, workload in targets
     ]

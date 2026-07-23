@@ -6,12 +6,14 @@ import argparse
 from pathlib import Path
 
 from examples.moe.common import (
+    FP8_QUANTIZATION,
     PRESET_SHAPES,
     MoeShape,
     create_trace_set,
     create_trace_set_from_shapes,
     parse_seq_lens,
 )
+from examples.moe.w4a8 import W4A8_QUANTIZATION
 
 
 def main() -> None:
@@ -35,6 +37,14 @@ def main() -> None:
     parser.add_argument("--n-group", type=int)
     parser.add_argument("--topk-group", type=int)
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
+    parser.add_argument(
+        "--quantization", choices=(FP8_QUANTIZATION, W4A8_QUANTIZATION), default=FP8_QUANTIZATION
+    )
+    parser.add_argument(
+        "--quantization-device",
+        default="cuda:0",
+        help="CUDA device used only to create MXFP4/MXFP8 workload tensors.",
+    )
     parser.add_argument("--hidden-size", type=int, default=1024)
     parser.add_argument("--intermediate-size", type=int, default=512)
     parser.add_argument("--seed", type=int, default=0)
@@ -49,7 +59,11 @@ def main() -> None:
     if args.preset:
         shapes = [shape for name in args.preset for shape in PRESET_SHAPES[name]]
         out = create_trace_set_from_shapes(
-            args.out, shapes, seed=args.seed, overwrite=args.overwrite
+            args.out,
+            shapes,
+            seed=args.seed,
+            overwrite=args.overwrite,
+            quantization_device=args.quantization_device,
         )
         print(out)
         return
@@ -66,10 +80,17 @@ def main() -> None:
         n_group=args.n_group,
         topk_group=args.topk_group,
         routed_scaling_factor=args.routed_scaling_factor,
+        quantization=args.quantization,
         hidden_size=args.hidden_size,
         intermediate_size=args.intermediate_size,
     )
-    out = create_trace_set(args.out, shape, seed=args.seed, overwrite=args.overwrite)
+    out = create_trace_set(
+        args.out,
+        shape,
+        seed=args.seed,
+        overwrite=args.overwrite,
+        quantization_device=args.quantization_device,
+    )
     print(out)
 
 

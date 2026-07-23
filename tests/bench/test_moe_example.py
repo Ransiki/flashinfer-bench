@@ -92,18 +92,13 @@ def test_moe_matrix_trace_set_contains_offsets_and_metadata(tmp_path: Path):
         overwrite=True,
     )
 
-    metadata = json.loads(
-        (root / "metadata" / "moe_matrix.json").read_text(encoding="utf-8")
-    )
+    metadata = json.loads((root / "metadata" / "moe_matrix.json").read_text(encoding="utf-8"))
     targets = list_benchmark_targets(root)
 
     assert metadata["num_workloads"] == len(targets)
     assert metadata["solution_base_name"] == SOLUTION_NAME
     assert len(targets) >= 3
-    assert any(
-        workload["inputs"]["local_expert_offset"]["value"] != 0
-        for _, workload in targets
-    )
+    assert any(workload["inputs"]["local_expert_offset"]["value"] != 0 for _, workload in targets)
 
 
 def test_moe_definition_and_solution_validate_without_flashinfer_import():
@@ -143,7 +138,7 @@ def test_moe_compare_reads_bench_traces(tmp_path: Path):
     trace = {
         "definition": "def",
         "workload": {"uuid": "wl", "axes": {"seq_len": 1}, "inputs": {}},
-        "solution": SOLUTION_NAME,
+        "solution": f"{SOLUTION_NAME}__def",
         "evaluation": {
             "status": "PASSED",
             "performance": {
@@ -157,5 +152,5 @@ def test_moe_compare_reads_bench_traces(tmp_path: Path):
 
     solution_name, latency = _find_bench_latency(trace_root, "def", "wl", SOLUTION_NAME)
 
-    assert solution_name == SOLUTION_NAME
+    assert solution_name == f"{SOLUTION_NAME}__def"
     assert latency == 1.25

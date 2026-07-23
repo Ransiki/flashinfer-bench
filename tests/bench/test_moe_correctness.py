@@ -6,17 +6,20 @@ from packaging.version import Version
 
 from examples.moe.common import (
     BLOCK_SIZE,
+    FP8_QUANTIZATION,
     PRESET_SHAPES,
     MoeShape,
     _fp8_block_quant_1d,
     _fp8_block_quant_2d,
-    build_workload_tensors,
     build_definition,
     build_solution,
+    build_solutions,
+    build_workload_tensors,
     dequantize_fp8_block_1d,
     dequantize_fp8_block_2d,
 )
 from examples.moe.correctness import validate_public_moe_correctness
+from examples.moe.w4a8 import W4A8_CUTLASS_SOLUTION_NAME, W4A8_QUANTIZATION, W4A8_SOLUTION_NAME
 
 
 def test_fp8_activation_quantization_uses_kernel_scale_layout():
@@ -176,6 +179,103 @@ def test_deepseek_routing_workload_has_nonzero_bias():
 
     assert torch.count_nonzero(tensors["routing_bias"]).item() > 0
     assert tensors["routing_bias"].dtype == torch.bfloat16
+
+
+def test_w4a8_definition_and_solution_match_public_api():
+    shape = MoeShape(
+        seq_lens=(2,),
+        num_experts=8,
+        top_k=2,
+        num_local_experts=4,
+        hidden_size=BLOCK_SIZE,
+        intermediate_size=BLOCK_SIZE,
+        quantization=W4A8_QUANTIZATION,
+    )
+
+    definition = build_definition(shape)
+    solution = build_solution(definition)
+    solutions = build_solutions(definition)
+    source = solution["sources"][0]["content"]
+
+    assert definition["name"].startswith("moe_w4a8_mxfp4_mxfp8_default_routing")
+    assert "quantization:w4a8" in definition["tags"]
+    assert definition["inputs"]["hidden_states"]["dtype"] == "float8_e4m3fn"
+    assert definition["inputs"]["gemm1_weights"]["dtype"] == "int8"
+    assert definition["inputs"]["gemm1_weights_scale"]["dtype"] == "float8_e4m3fn"
+    assert "gemm1_weights_scale_linear" in definition["inputs"]
+    assert solution["name"] == W4A8_SOLUTION_NAME
+    assert "trtllm_fp4_block_scale_moe" in source
+    assert "routing_method_type=0" in source
+    assert "FLASHINFER_PRIVATE_CUBIN_DIR" in source
+    assert "ActivationType.Situ" not in source
+    assert [item["name"] for item in solutions] == [W4A8_SOLUTION_NAME, W4A8_CUTLASS_SOLUTION_NAME]
+    cutlass_source = solutions[1]["sources"][0]["content"]
+    assert "cutlass_fused_moe" in cutlass_source
+    assert "use_mxfp8_act_scaling=True" in cutlass_source
+    assert "swizzled_input_sf=False" in cutlass_source
+
+
+def test_w4a8_presets_cover_smoke_and_real_deepseek_routing():
+    assert len(PRESET_SHAPES["w4a8-smoke"]) == 1
+    shapes = PRESET_SHAPES["w4a8"]
+
+    assert all(shape.quantization == W4A8_QUANTIZATION for shape in shapes)
+    assert any(
+        shape.routing_method == "default" and {1, 16, 64}.issubset(set(shape.seq_lens))
+        for shape in shapes
+    )
+    assert any(
+        shape.routing_method == "deepseek_v3"
+        and shape.num_experts == 256
+        and shape.top_k == 8
+        and shape.n_group == 8
+        and shape.topk_group == 4
+        and shape.hidden_size == 7168
+        and shape.intermediate_size == 2048
+        for shape in shapes
+    )
+    assert all(
+        shape.quantization == FP8_QUANTIZATION
+        for preset in ("smoke", "correctness", "coverage", "nightly")
+        for shape in PRESET_SHAPES[preset]
+    )
+
+
+@pytest.mark.requires_torch_cuda
+def test_public_w4a8_quantization_layout(monkeypatch: pytest.MonkeyPatch):
+    try:
+        flashinfer_version = Version(metadata.version("flashinfer-python"))
+    except metadata.PackageNotFoundError:
+        pytest.skip("flashinfer-python is not installed")
+    if flashinfer_version < Version("0.6.15"):
+        pytest.skip("public W4A8 test requires flashinfer-python>=0.6.15")
+
+    monkeypatch.delenv("FLASHINFER_PRIVATE_CUBIN_DIR", raising=False)
+    monkeypatch.delenv("FLASHINFER_PRIVATE_CUBINS_REPOSITORY", raising=False)
+    monkeypatch.delenv("FLASHINFER_NO_DOWNLOAD", raising=False)
+    shape = MoeShape(
+        seq_lens=(2,),
+        num_experts=4,
+        top_k=2,
+        num_local_experts=2,
+        hidden_size=BLOCK_SIZE,
+        intermediate_size=BLOCK_SIZE,
+        quantization=W4A8_QUANTIZATION,
+    )
+
+    tensors = build_workload_tensors(shape, seq_len=2, seed=0, quantization_device="cuda:0")
+
+    assert tensors["hidden_states"].dtype == torch.float8_e4m3fn
+    assert tuple(tensors["hidden_states_scale"].shape) == (2, BLOCK_SIZE // 32)
+    assert tensors["gemm1_weights"].dtype == torch.int8
+    assert tensors["gemm1_weights"].shape[-1] == BLOCK_SIZE // 2
+    assert tensors["gemm1_weights_linear"].dtype == torch.int8
+    assert not torch.equal(tensors["gemm1_weights"], tensors["gemm1_weights_linear"])
+    assert tensors["gemm1_weights_scale"].dtype == torch.float8_e4m3fn
+    assert tensors["gemm1_weights_scale_linear"].dtype == torch.int8
+    assert tensors["gemm1_weights_scale_cutlass"].dtype == torch.int8
+    assert tensors["gemm1_weights_scale"].shape == tensors["gemm1_weights_scale_linear"].shape
+    assert torch.isfinite(tensors["output1_scale_scalar"]).all()
 
 
 @pytest.mark.requires_torch_cuda

@@ -1,0 +1,7 @@
+# Matches FP4Moe.get_tolerances() in the public FlashInfer MoE test fixture.
+
+op_type_config:
+  moe:
+    rtol: 0.85
+    atol: 0.1
+    required_matched_ratio: 0.92

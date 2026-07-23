@@ -30,8 +30,12 @@ def _find_bench_latency(
                 continue
             if trace.get("workload", {}).get("uuid") != workload_uuid:
                 continue
-            if solution_name is not None and trace.get("solution") != solution_name:
-                continue
+            if solution_name is not None:
+                trace_solution = trace.get("solution") or ""
+                if trace_solution != solution_name and not trace_solution.startswith(
+                    f"{solution_name}__"
+                ):
+                    continue
             evaluation = trace.get("evaluation") or {}
             if evaluation.get("status") != "PASSED":
                 continue
@@ -61,8 +65,14 @@ def main() -> None:
     standalone_results = _load_standalone(args.standalone_json)
     results: List[Dict[str, Any]] = []
     for standalone in standalone_results:
+        requested_solution = args.solution
+        if requested_solution is None:
+            requested_solution = standalone.get("solution", "").removesuffix("_standalone") or None
         solution_name, bench_latency = _find_bench_latency(
-            args.trace_set, standalone["definition"], standalone["workload_uuid"], args.solution
+            args.trace_set,
+            standalone["definition"],
+            standalone["workload_uuid"],
+            requested_solution,
         )
 
         standalone_latency = float(standalone["latency_ms"])
