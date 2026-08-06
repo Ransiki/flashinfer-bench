@@ -199,20 +199,42 @@ def test_w4a8_definition_and_solution_match_public_api():
 
     assert definition["name"].startswith("moe_w4a8_mxfp4_mxfp8_default_routing")
     assert "quantization:w4a8" in definition["tags"]
+    assert not any(tag.startswith(("fi_api:", "cubin:")) for tag in definition["tags"])
     assert definition["inputs"]["hidden_states"]["dtype"] == "float8_e4m3fn"
     assert definition["inputs"]["gemm1_weights"]["dtype"] == "int8"
-    assert definition["inputs"]["gemm1_weights_scale"]["dtype"] == "float8_e4m3fn"
-    assert "gemm1_weights_scale_linear" in definition["inputs"]
+    assert definition["inputs"]["gemm1_weights_scale"]["dtype"] == "int8"
+    assert not any(
+        suffix in input_name
+        for input_name in definition["inputs"]
+        for suffix in ("_linear", "_cutlass")
+    )
+    assert not any(input_name.startswith("output") for input_name in definition["inputs"])
     assert solution["name"] == W4A8_SOLUTION_NAME
     assert "trtllm_fp4_block_scale_moe" in source
+    assert "_prepare_trtllm_weight_layout" in source
     assert "routing_method_type=0" in source
     assert "FLASHINFER_PRIVATE_CUBIN_DIR" in source
     assert "ActivationType.Situ" not in source
     assert [item["name"] for item in solutions] == [W4A8_SOLUTION_NAME, W4A8_CUTLASS_SOLUTION_NAME]
     cutlass_source = solutions[1]["sources"][0]["content"]
     assert "cutlass_fused_moe" in cutlass_source
+    assert "_prepare_cutlass_scale_layout" in cutlass_source
     assert "use_mxfp8_act_scaling=True" in cutlass_source
     assert "swizzled_input_sf=False" in cutlass_source
+
+
+def test_solution_definition_mapping_is_quantization_specific():
+    all_shapes = {shape for shapes in PRESET_SHAPES.values() for shape in shapes}
+    for shape in all_shapes:
+        definition = build_definition(shape)
+        solutions = build_solutions(definition)
+        solution_names = [solution["name"].split("__", 1)[0] for solution in solutions]
+        assert not any(tag.startswith(("fi_api:", "cubin:")) for tag in definition.get("tags", ()))
+        if shape.quantization == W4A8_QUANTIZATION:
+            assert solution_names == [W4A8_SOLUTION_NAME, W4A8_CUTLASS_SOLUTION_NAME]
+        else:
+            assert solution_names == ["flashinfer_fp8_block_scale_moe"]
+        assert all(solution["definition"] == definition["name"] for solution in solutions)
 
 
 def test_w4a8_presets_cover_smoke_and_real_deepseek_routing():
@@ -269,13 +291,73 @@ def test_public_w4a8_quantization_layout(monkeypatch: pytest.MonkeyPatch):
     assert tuple(tensors["hidden_states_scale"].shape) == (2, BLOCK_SIZE // 32)
     assert tensors["gemm1_weights"].dtype == torch.int8
     assert tensors["gemm1_weights"].shape[-1] == BLOCK_SIZE // 2
-    assert tensors["gemm1_weights_linear"].dtype == torch.int8
-    assert not torch.equal(tensors["gemm1_weights"], tensors["gemm1_weights_linear"])
-    assert tensors["gemm1_weights_scale"].dtype == torch.float8_e4m3fn
-    assert tensors["gemm1_weights_scale_linear"].dtype == torch.int8
-    assert tensors["gemm1_weights_scale_cutlass"].dtype == torch.int8
-    assert tensors["gemm1_weights_scale"].shape == tensors["gemm1_weights_scale_linear"].shape
-    assert torch.isfinite(tensors["output1_scale_scalar"]).all()
+    assert tensors["gemm1_weights_scale"].dtype == torch.int8
+    assert set(tensors) == {
+        "routing_logits",
+        "routing_bias",
+        "hidden_states",
+        "hidden_states_scale",
+        "gemm1_weights",
+        "gemm1_weights_scale",
+        "gemm2_weights",
+        "gemm2_weights_scale",
+    }
+
+
+@pytest.mark.requires_torch_cuda
+def test_public_w4a8_solutions_share_canonical_workload(monkeypatch: pytest.MonkeyPatch):
+    try:
+        flashinfer_version = Version(metadata.version("flashinfer-python"))
+    except metadata.PackageNotFoundError:
+        pytest.skip("flashinfer-python is not installed")
+    if flashinfer_version < Version("0.6.15"):
+        pytest.skip("public W4A8 test requires flashinfer-python>=0.6.15")
+
+    monkeypatch.delenv("FLASHINFER_PRIVATE_CUBIN_DIR", raising=False)
+    monkeypatch.delenv("FLASHINFER_PRIVATE_CUBINS_REPOSITORY", raising=False)
+    monkeypatch.delenv("FLASHINFER_NO_DOWNLOAD", raising=False)
+    shape = MoeShape(
+        seq_lens=(16,),
+        num_experts=8,
+        top_k=2,
+        num_local_experts=8,
+        hidden_size=1024,
+        intermediate_size=512,
+        quantization=W4A8_QUANTIZATION,
+    )
+    definition = build_definition(shape)
+    tensors = build_workload_tensors(shape, seq_len=16, seed=7, quantization_device="cuda:0")
+    scalar_inputs = {
+        "top_k": shape.top_k,
+        "local_expert_offset": shape.local_expert_offset,
+        "routed_scaling_factor": shape.routed_scaling_factor,
+    }
+    args = [
+        tensors[name].to("cuda:0") if name in tensors else scalar_inputs[name]
+        for name in definition["inputs"]
+    ]
+
+    reference_namespace: dict = {}
+    exec(definition["reference"], reference_namespace)
+    reference = reference_namespace["run"](*args)
+    outputs = []
+    for solution in build_solutions(definition):
+        namespace: dict = {}
+        exec(solution["sources"][0]["content"], namespace)
+        output = namespace["run"](*args)
+        assert output.shape == reference.shape
+        assert output.dtype == reference.dtype
+        assert torch.isfinite(output.to(torch.float32)).all()
+        diff = (output.to(torch.float32) - reference.to(torch.float32)).abs()
+        matched_ratio = ((diff <= 0.1) | (diff <= 0.85 * reference.abs())).float().mean()
+        assert matched_ratio.item() >= 0.92
+        outputs.append(output)
+
+    backend_diff = (outputs[0].to(torch.float32) - outputs[1].to(torch.float32)).abs()
+    backend_matched_ratio = (
+        ((backend_diff <= 0.1) | (backend_diff <= 0.85 * outputs[0].abs())).float().mean()
+    )
+    assert backend_matched_ratio.item() >= 0.92
 
 
 @pytest.mark.requires_torch_cuda

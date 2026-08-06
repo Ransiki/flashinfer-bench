@@ -51,6 +51,13 @@ def _lowbit_def(n: int = 4) -> Definition:
     )
 
 
+def _tagged_lowbit_def(quantization: str) -> Definition:
+    definition = _lowbit_def()
+    return definition.model_copy(
+        update={"name": "tagged_moe", "tags": [f"quantization:{quantization}"]}
+    )
+
+
 @pytest.fixture(autouse=True)
 def _patch_time_runnable(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(default_eval_module, "time_runnable", lambda *args, **kwargs: 1.0)
@@ -513,6 +520,12 @@ def test_resolve_evaluator_selects_sampling():
 
 def test_resolve_evaluator_selects_lowbit():
     evaluator = resolve_evaluator(_lowbit_def())
+    assert evaluator is LowBitEvaluator
+
+
+@pytest.mark.parametrize("quantization", ["w4a8", "float4_e2m1fn_mxfp4"])
+def test_resolve_evaluator_selects_tagged_lowbit_moe(quantization: str):
+    evaluator = resolve_evaluator(_tagged_lowbit_def(quantization))
     assert evaluator is LowBitEvaluator
 
 

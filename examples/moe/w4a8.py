@@ -10,7 +10,9 @@ from typing import Any, Dict
 
 import torch
 
-W4A8_QUANTIZATION = "w4a8_mxfp4_mxfp8"
+from examples.moe.models import W4A8_QUANTIZATION as W4A8_QUANTIZATION
+
+
 W4A8_SOLUTION_NAME = "flashinfer_w4a8_block_scale_moe"
 W4A8_CUTLASS_SOLUTION_NAME = "flashinfer_cutlass_w4a8_moe"
 W4A8_SOLUTION_AUTHOR = "baseline"
@@ -77,16 +79,16 @@ def _run_experts(
     hidden_states,
     hidden_states_scale,
     gemm1_weights,
-    gemm1_weights_scale_linear,
+    gemm1_weights_scale,
     gemm2_weights,
-    gemm2_weights_scale_linear,
+    gemm2_weights_scale,
     weights,
     expert_idx,
     local_expert_offset,
 ):
     hidden = _dequantize_mxfp8(hidden_states, hidden_states_scale)
-    gemm1 = _dequantize_mxfp4(gemm1_weights, gemm1_weights_scale_linear)
-    gemm2 = _dequantize_mxfp4(gemm2_weights, gemm2_weights_scale_linear)
+    gemm1 = _dequantize_mxfp4(gemm1_weights, gemm1_weights_scale)
+    gemm2 = _dequantize_mxfp4(gemm2_weights, gemm2_weights_scale)
     seq_len, hidden_size = hidden.shape
     num_local_experts, gemm1_out_size, _ = gemm1.shape
     intermediate_size = gemm1_out_size // 2
@@ -123,25 +125,13 @@ def run(
     hidden_states,
     hidden_states_scale,
     gemm1_weights,
-    gemm1_weights_linear,
     gemm1_weights_scale,
-    gemm1_weights_scale_linear,
-    gemm1_weights_scale_cutlass,
     gemm2_weights,
-    gemm2_weights_linear,
     gemm2_weights_scale,
-    gemm2_weights_scale_linear,
-    gemm2_weights_scale_cutlass,
-    output1_scale_scalar,
-    output1_scale_gate_scalar,
-    output2_scale_scalar,
     top_k,
     local_expert_offset,
     routed_scaling_factor,
 ):
-    del gemm1_weights, gemm1_weights_scale, gemm2_weights, gemm2_weights_scale
-    del gemm1_weights_scale_cutlass, gemm2_weights_scale_cutlass
-    del output1_scale_scalar, output1_scale_gate_scalar, output2_scale_scalar
     logits = routing_logits.to(torch.float32) + routing_bias.to(torch.float32).reshape(1, -1)
     probabilities = torch.softmax(logits, dim=-1)
     weights, expert_idx = torch.topk(
@@ -151,10 +141,10 @@ def run(
     return _run_experts(
         hidden_states,
         hidden_states_scale,
-        gemm1_weights_linear,
-        gemm1_weights_scale_linear,
-        gemm2_weights_linear,
-        gemm2_weights_scale_linear,
+        gemm1_weights,
+        gemm1_weights_scale,
+        gemm2_weights,
+        gemm2_weights_scale,
         weights,
         expert_idx,
         local_expert_offset,
@@ -170,27 +160,15 @@ def run(
     hidden_states,
     hidden_states_scale,
     gemm1_weights,
-    gemm1_weights_linear,
     gemm1_weights_scale,
-    gemm1_weights_scale_linear,
-    gemm1_weights_scale_cutlass,
     gemm2_weights,
-    gemm2_weights_linear,
     gemm2_weights_scale,
-    gemm2_weights_scale_linear,
-    gemm2_weights_scale_cutlass,
-    output1_scale_scalar,
-    output1_scale_gate_scalar,
-    output2_scale_scalar,
     top_k,
     n_group,
     topk_group,
     local_expert_offset,
     routed_scaling_factor,
 ):
-    del gemm1_weights, gemm1_weights_scale, gemm2_weights, gemm2_weights_scale
-    del gemm1_weights_scale_cutlass, gemm2_weights_scale_cutlass
-    del output1_scale_scalar, output1_scale_gate_scalar, output2_scale_scalar
     seq_len, num_experts = routing_logits.shape
     scores = torch.sigmoid(routing_logits.to(torch.float32))
     selection_scores = scores + routing_bias.to(torch.float32).reshape(1, -1)
@@ -219,10 +197,10 @@ def run(
     return _run_experts(
         hidden_states,
         hidden_states_scale,
-        gemm1_weights_linear,
-        gemm1_weights_scale_linear,
-        gemm2_weights_linear,
-        gemm2_weights_scale_linear,
+        gemm1_weights,
+        gemm1_weights_scale,
+        gemm2_weights,
+        gemm2_weights_scale,
         weights,
         expert_idx,
         local_expert_offset,
@@ -246,6 +224,8 @@ import torch
 
 
 _RUNTIME_VALIDATED = False
+_WEIGHT_LAYOUT_CACHE = {}
+_OUTPUT_SCALE_CACHE = {}
 
 
 def _require_public_w4a8_runtime(fn) -> None:
@@ -297,6 +277,75 @@ def _swiglu_activation_value() -> int:
         return int(ActivationType.Swiglu)
     except Exception:
         return 3
+
+
+def _cache_key(weights, scales, is_gated):
+    return (
+        weights.data_ptr(),
+        scales.data_ptr(),
+        tuple(weights.shape),
+        tuple(scales.shape),
+        weights.device,
+        bool(is_gated),
+    )
+
+
+def _prepare_trtllm_weight_layout(weights, scales, is_gated):
+    key = _cache_key(weights, scales, is_gated)
+    cached = _WEIGHT_LAYOUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    from flashinfer.fused_moe.core import (
+        _maybe_get_cached_w3_w1_permute_indices,
+        get_w2_permute_indices_with_cache,
+    )
+    from flashinfer.quantization import block_scale_interleave
+
+    permute_cache = {}
+    shuffled_weights = []
+    shuffled_scales = []
+    for expert_weight, expert_scale in zip(weights, scales):
+        packed = expert_weight.view(torch.uint8)
+        linear_scale = expert_scale.view(torch.uint8)
+        if is_gated:
+            weight_indices = _maybe_get_cached_w3_w1_permute_indices(
+                permute_cache, packed, 128, is_gated_act_gemm=True
+            )
+            scale_indices = _maybe_get_cached_w3_w1_permute_indices(
+                permute_cache,
+                linear_scale,
+                128,
+                num_elts_per_sf=16,
+                is_gated_act_gemm=True,
+            )
+        else:
+            weight_indices = get_w2_permute_indices_with_cache(permute_cache, packed, 128)
+            scale_indices = get_w2_permute_indices_with_cache(
+                permute_cache, linear_scale, 128, num_elts_per_sf=16
+            )
+        shuffled_weights.append(packed[weight_indices.to(packed.device)].contiguous())
+        shuffled_scales.append(
+            block_scale_interleave(
+                linear_scale[scale_indices.to(linear_scale.device)].contiguous()
+            )
+        )
+
+    prepared = (
+        torch.stack(shuffled_weights).reshape(weights.shape),
+        torch.stack(shuffled_scales).view(torch.float8_e4m3fn).reshape(scales.shape),
+    )
+    _WEIGHT_LAYOUT_CACHE[key] = prepared
+    return prepared
+
+
+def _output_scales(num_local_experts, device):
+    key = (int(num_local_experts), device)
+    scales = _OUTPUT_SCALE_CACHE.get(key)
+    if scales is None:
+        scales = torch.ones(int(num_local_experts), dtype=torch.float32, device=device)
+        _OUTPUT_SCALE_CACHE[key] = scales
+    return scales
 """
 
 
@@ -307,29 +356,22 @@ def run(
     hidden_states,
     hidden_states_scale,
     gemm1_weights,
-    gemm1_weights_linear,
     gemm1_weights_scale,
-    gemm1_weights_scale_linear,
-    gemm1_weights_scale_cutlass,
     gemm2_weights,
-    gemm2_weights_linear,
     gemm2_weights_scale,
-    gemm2_weights_scale_linear,
-    gemm2_weights_scale_cutlass,
-    output1_scale_scalar,
-    output1_scale_gate_scalar,
-    output2_scale_scalar,
     top_k,
     local_expert_offset,
     routed_scaling_factor,
 ):
-    del gemm1_weights_linear, gemm1_weights_scale_linear
-    del gemm2_weights_linear, gemm2_weights_scale_linear
-    del gemm1_weights_scale_cutlass, gemm2_weights_scale_cutlass
     from flashinfer.fused_moe import trtllm_fp4_block_scale_moe
     _require_public_w4a8_runtime(trtllm_fp4_block_scale_moe)
-    gemm1_weights = gemm1_weights.view(torch.uint8)
-    gemm2_weights = gemm2_weights.view(torch.uint8)
+    gemm1_weights, gemm1_weights_scale = _prepare_trtllm_weight_layout(
+        gemm1_weights, gemm1_weights_scale, True
+    )
+    gemm2_weights, gemm2_weights_scale = _prepare_trtllm_weight_layout(
+        gemm2_weights, gemm2_weights_scale, False
+    )
+    output_scales = _output_scales(gemm1_weights.shape[0], hidden_states.device)
     output = trtllm_fp4_block_scale_moe(
         routing_logits,
         routing_bias,
@@ -344,9 +386,9 @@ def run(
         gemm2_weights,
         gemm2_weights_scale,
         None,
-        output1_scale_scalar,
-        output1_scale_gate_scalar,
-        output2_scale_scalar,
+        output_scales,
+        output_scales,
+        output_scales,
         num_experts=int(routing_logits.shape[1]),
         top_k=int(top_k),
         n_group=None,
@@ -375,31 +417,24 @@ def run(
     hidden_states,
     hidden_states_scale,
     gemm1_weights,
-    gemm1_weights_linear,
     gemm1_weights_scale,
-    gemm1_weights_scale_linear,
-    gemm1_weights_scale_cutlass,
     gemm2_weights,
-    gemm2_weights_linear,
     gemm2_weights_scale,
-    gemm2_weights_scale_linear,
-    gemm2_weights_scale_cutlass,
-    output1_scale_scalar,
-    output1_scale_gate_scalar,
-    output2_scale_scalar,
     top_k,
     n_group,
     topk_group,
     local_expert_offset,
     routed_scaling_factor,
 ):
-    del gemm1_weights_linear, gemm1_weights_scale_linear
-    del gemm2_weights_linear, gemm2_weights_scale_linear
-    del gemm1_weights_scale_cutlass, gemm2_weights_scale_cutlass
     from flashinfer.fused_moe import trtllm_fp4_block_scale_moe
     _require_public_w4a8_runtime(trtllm_fp4_block_scale_moe)
-    gemm1_weights = gemm1_weights.view(torch.uint8)
-    gemm2_weights = gemm2_weights.view(torch.uint8)
+    gemm1_weights, gemm1_weights_scale = _prepare_trtllm_weight_layout(
+        gemm1_weights, gemm1_weights_scale, True
+    )
+    gemm2_weights, gemm2_weights_scale = _prepare_trtllm_weight_layout(
+        gemm2_weights, gemm2_weights_scale, False
+    )
+    output_scales = _output_scales(gemm1_weights.shape[0], hidden_states.device)
     output = trtllm_fp4_block_scale_moe(
         routing_logits,
         routing_bias,
@@ -414,9 +449,9 @@ def run(
         gemm2_weights,
         gemm2_weights_scale,
         None,
-        output1_scale_scalar,
-        output1_scale_gate_scalar,
-        output2_scale_scalar,
+        output_scales,
+        output_scales,
+        output_scales,
         num_experts=int(routing_logits.shape[1]),
         top_k=int(top_k),
         n_group=int(n_group),
@@ -454,6 +489,8 @@ import torch
 
 
 _RUNTIME_VALIDATED = False
+_CUTLASS_SCALE_CACHE = {}
+_OUTPUT_SCALE_CACHE = {}
 
 
 def _require_public_cutlass_runtime(fn) -> None:
@@ -503,15 +540,36 @@ def _swiglu_activation():
     return ActivationType.Swiglu
 
 
+def _prepare_cutlass_scale_layout(scales):
+    key = (scales.data_ptr(), tuple(scales.shape), scales.device)
+    cached = _CUTLASS_SCALE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from flashinfer.quantization import block_scale_interleave
+
+    prepared = torch.stack(
+        [block_scale_interleave(scale.view(torch.uint8).contiguous()) for scale in scales]
+    ).reshape(scales.shape)
+    _CUTLASS_SCALE_CACHE[key] = prepared
+    return prepared
+
+
+def _output_scales(num_local_experts, device):
+    key = (int(num_local_experts), device)
+    scales = _OUTPUT_SCALE_CACHE.get(key)
+    if scales is None:
+        scales = torch.ones(int(num_local_experts), dtype=torch.float32, device=device)
+        _OUTPUT_SCALE_CACHE[key] = scales
+    return scales
+
+
 def _run_cutlass(
     hidden_states,
     hidden_states_scale,
-    gemm1_weights_linear,
-    gemm1_weights_scale_cutlass,
-    gemm2_weights_linear,
-    gemm2_weights_scale_cutlass,
-    output1_scale_scalar,
-    output2_scale_scalar,
+    gemm1_weights,
+    gemm1_weights_scale,
+    gemm2_weights,
+    gemm2_weights_scale,
     selected_experts,
     routing_weights,
     num_experts,
@@ -519,13 +577,16 @@ def _run_cutlass(
 ):
     from flashinfer.fused_moe import cutlass_fused_moe
     _require_public_cutlass_runtime(cutlass_fused_moe)
-    local_num_experts = int(gemm1_weights_linear.shape[0])
+    local_num_experts = int(gemm1_weights.shape[0])
     if int(num_experts) % local_num_experts:
         raise ValueError("CUTLASS W4A8 requires equal-size expert-parallel slices")
     if int(local_expert_offset) % local_num_experts:
         raise ValueError("local_expert_offset must align to the local expert count")
     ep_size = int(num_experts) // local_num_experts
     ep_rank = int(local_expert_offset) // local_num_experts
+    gemm1_weights_scale = _prepare_cutlass_scale_layout(gemm1_weights_scale)
+    gemm2_weights_scale = _prepare_cutlass_scale_layout(gemm2_weights_scale)
+    output_scales = _output_scales(local_num_experts, hidden_states.device)
     output = torch.empty(
         (hidden_states.shape[0], hidden_states.shape[1]),
         dtype=torch.bfloat16,
@@ -535,14 +596,14 @@ def _run_cutlass(
         hidden_states,
         selected_experts.to(torch.int32),
         routing_weights.to(torch.float32),
-        gemm1_weights_linear.view(torch.uint8).contiguous().view(torch.long),
-        gemm2_weights_linear.view(torch.uint8).contiguous().view(torch.long),
+        gemm1_weights.view(torch.uint8).contiguous().view(torch.long),
+        gemm2_weights.view(torch.uint8).contiguous().view(torch.long),
         torch.bfloat16,
         quant_scales=[
-            gemm1_weights_scale_cutlass.view(torch.int32),
-            output1_scale_scalar,
-            gemm2_weights_scale_cutlass.view(torch.int32),
-            output2_scale_scalar,
+            gemm1_weights_scale.view(torch.int32),
+            output_scales,
+            gemm2_weights_scale.view(torch.int32),
+            output_scales,
         ],
         input_sf=hidden_states_scale.view(torch.uint8),
         ep_size=ep_size,
@@ -564,25 +625,13 @@ def run(
     hidden_states,
     hidden_states_scale,
     gemm1_weights,
-    gemm1_weights_linear,
     gemm1_weights_scale,
-    gemm1_weights_scale_linear,
-    gemm1_weights_scale_cutlass,
     gemm2_weights,
-    gemm2_weights_linear,
     gemm2_weights_scale,
-    gemm2_weights_scale_linear,
-    gemm2_weights_scale_cutlass,
-    output1_scale_scalar,
-    output1_scale_gate_scalar,
-    output2_scale_scalar,
     top_k,
     local_expert_offset,
     routed_scaling_factor,
 ):
-    del gemm1_weights, gemm1_weights_scale, gemm1_weights_scale_linear
-    del gemm2_weights, gemm2_weights_scale, gemm2_weights_scale_linear
-    del output1_scale_gate_scalar
     logits = routing_logits.to(torch.float32) + routing_bias.to(torch.float32).reshape(1, -1)
     probabilities = torch.softmax(logits, dim=-1)
     routing_weights, selected_experts = torch.topk(
@@ -592,12 +641,10 @@ def run(
     return _run_cutlass(
         hidden_states,
         hidden_states_scale,
-        gemm1_weights_linear,
-        gemm1_weights_scale_cutlass,
-        gemm2_weights_linear,
-        gemm2_weights_scale_cutlass,
-        output1_scale_scalar,
-        output2_scale_scalar,
+        gemm1_weights,
+        gemm1_weights_scale,
+        gemm2_weights,
+        gemm2_weights_scale,
         selected_experts,
         routing_weights,
         routing_logits.shape[1],
@@ -613,27 +660,15 @@ def run(
     hidden_states,
     hidden_states_scale,
     gemm1_weights,
-    gemm1_weights_linear,
     gemm1_weights_scale,
-    gemm1_weights_scale_linear,
-    gemm1_weights_scale_cutlass,
     gemm2_weights,
-    gemm2_weights_linear,
     gemm2_weights_scale,
-    gemm2_weights_scale_linear,
-    gemm2_weights_scale_cutlass,
-    output1_scale_scalar,
-    output1_scale_gate_scalar,
-    output2_scale_scalar,
     top_k,
     n_group,
     topk_group,
     local_expert_offset,
     routed_scaling_factor,
 ):
-    del gemm1_weights, gemm1_weights_scale, gemm1_weights_scale_linear
-    del gemm2_weights, gemm2_weights_scale, gemm2_weights_scale_linear
-    del output1_scale_gate_scalar
     seq_len, num_experts = routing_logits.shape
     scores = torch.sigmoid(routing_logits.to(torch.float32))
     selection_scores = scores + routing_bias.to(torch.float32).reshape(1, -1)
@@ -662,12 +697,10 @@ def run(
     return _run_cutlass(
         hidden_states,
         hidden_states_scale,
-        gemm1_weights_linear,
-        gemm1_weights_scale_cutlass,
-        gemm2_weights_linear,
-        gemm2_weights_scale_cutlass,
-        output1_scale_scalar,
-        output2_scale_scalar,
+        gemm1_weights,
+        gemm1_weights_scale,
+        gemm2_weights,
+        gemm2_weights_scale,
         selected_experts,
         routing_weights,
         num_experts,
@@ -731,61 +764,22 @@ def build_w4a8_definition(shape: Any, name: str) -> Dict[str, Any]:
         "gemm1_weights": _tensor(
             ["num_local_experts", "gemm1_out_size", "packed_hidden_size"],
             "int8",
-            "Kernel-shuffled E2M1 MXFP4 bytes; the solution reinterprets them as uint8.",
-        ),
-        "gemm1_weights_linear": _tensor(
-            ["num_local_experts", "gemm1_out_size", "packed_hidden_size"],
-            "int8",
-            "Linear packed E2M1 MXFP4 weights used only by the Torch reference.",
+            "Canonical linear-packed E2M1 MXFP4 weights.",
         ),
         "gemm1_weights_scale": _tensor(
             ["num_local_experts", "gemm1_out_size", "num_mx_hidden_blocks"],
-            "float8_e4m3fn",
-            "Kernel-swizzled UE8M0 bytes viewed as float8 for the public ABI.",
-        ),
-        "gemm1_weights_scale_linear": _tensor(
-            ["num_local_experts", "gemm1_out_size", "num_mx_hidden_blocks"],
             "int8",
-            "Linear UE8M0 scales used only by the independent Torch reference.",
-        ),
-        "gemm1_weights_scale_cutlass": _tensor(
-            ["num_local_experts", "gemm1_out_size", "num_mx_hidden_blocks"],
-            "int8",
-            "CUTLASS 128x4-interleaved UE8M0 scales stored as bytes.",
+            "Canonical linear UE8M0 scales for gemm1_weights.",
         ),
         "gemm2_weights": _tensor(
             ["num_local_experts", "hidden_size", "packed_intermediate_size"],
             "int8",
-            "Kernel-shuffled E2M1 MXFP4 bytes; the solution reinterprets them as uint8.",
-        ),
-        "gemm2_weights_linear": _tensor(
-            ["num_local_experts", "hidden_size", "packed_intermediate_size"],
-            "int8",
-            "Linear packed E2M1 MXFP4 weights used only by the Torch reference.",
+            "Canonical linear-packed E2M1 MXFP4 weights.",
         ),
         "gemm2_weights_scale": _tensor(
             ["num_local_experts", "hidden_size", "num_mx_intermediate_blocks"],
-            "float8_e4m3fn",
-            "Kernel-swizzled UE8M0 bytes viewed as float8 for the public ABI.",
-        ),
-        "gemm2_weights_scale_linear": _tensor(
-            ["num_local_experts", "hidden_size", "num_mx_intermediate_blocks"],
             "int8",
-            "Linear UE8M0 scales used only by the independent Torch reference.",
-        ),
-        "gemm2_weights_scale_cutlass": _tensor(
-            ["num_local_experts", "hidden_size", "num_mx_intermediate_blocks"],
-            "int8",
-            "CUTLASS 128x4-interleaved UE8M0 scales stored as bytes.",
-        ),
-        "output1_scale_scalar": _tensor(
-            ["num_local_experts"], "float32", "Per-expert FC1 output scales."
-        ),
-        "output1_scale_gate_scalar": _tensor(
-            ["num_local_experts"], "float32", "Per-expert FC1 gate output scales."
-        ),
-        "output2_scale_scalar": _tensor(
-            ["num_local_experts"], "float32", "Per-expert FC2 output scales."
+            "Canonical linear UE8M0 scales for gemm2_weights.",
         ),
         "top_k": _tensor(None, "int32", "Number of selected experts per token."),
         "local_expert_offset": _tensor(
@@ -797,13 +791,11 @@ def build_w4a8_definition(shape: Any, name: str) -> Dict[str, Any]:
     }
     reference = W4A8_DEFAULT_REFERENCE_SOURCE
     tags = [
-        "fi_api:flashinfer.fused_moe.trtllm_fp4_block_scale_moe",
         "quantization:w4a8",
         "weight_quantization:mxfp4",
         "activation_quantization:mxfp8",
         "routing:default",
         "activation:swiglu",
-        "cubin:public-online",
         f"model:{shape.model_tag}",
         "scope:local-rank-slice",
     ]
@@ -833,8 +825,8 @@ def build_w4a8_definition(shape: Any, name: str) -> Dict[str, Any]:
         "reference": reference,
         "tags": tags,
         "description": (
-            "Public FlashInfer W4A8 fused MoE with MXFP4 expert weights, "
-            "MXFP8 activations, SwiGLU, and "
+            "W4A8 local-rank MoE contract with MXFP4 expert weights, MXFP8 activations, "
+            "SwiGLU, and "
             f"{'DeepSeek-V3 grouped' if shape.routing_method == 'deepseek_v3' else 'default'} "
             "routing."
         ),
@@ -851,7 +843,7 @@ def build_w4a8_definition(shape: Any, name: str) -> Dict[str, Any]:
 
 
 def build_w4a8_solution(definition: Dict[str, Any], *, multi_definition: bool) -> Dict[str, Any]:
-    is_deepseek = "ds_routing" in definition["name"]
+    is_deepseek = "routing:deepseek_v3" in definition.get("tags", ())
     name = f"{W4A8_SOLUTION_NAME}__{definition['name']}" if multi_definition else W4A8_SOLUTION_NAME
     source = W4A8_DEEPSEEK_SOLUTION_SOURCE if is_deepseek else W4A8_DEFAULT_SOLUTION_SOURCE
     return {
@@ -876,7 +868,7 @@ def build_w4a8_solution(definition: Dict[str, Any], *, multi_definition: bool) -
 def build_w4a8_cutlass_solution(
     definition: Dict[str, Any], *, multi_definition: bool
 ) -> Dict[str, Any]:
-    is_deepseek = "ds_routing" in definition["name"]
+    is_deepseek = "routing:deepseek_v3" in definition.get("tags", ())
     name = (
         f"{W4A8_CUTLASS_SOLUTION_NAME}__{definition['name']}"
         if multi_definition
@@ -940,23 +932,15 @@ def _require_public_quantization_runtime(device: str) -> None:
 
 def _quantize_mxfp4_experts(
     weights: torch.Tensor, device: str, is_gated: bool
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     from flashinfer import fp4_quantize
-    from flashinfer.fused_moe.core import (
-        _maybe_get_cached_w3_w1_permute_indices,
-        get_w2_permute_indices_with_cache,
-    )
-    from flashinfer.quantization import block_scale_interleave
 
-    kernel_packed = []
     linear_packed = []
-    swizzled_scales = []
     linear_scales = []
-    cutlass_scales = []
     global_scale = torch.ones(1, dtype=torch.float32, device=device)
     rows = weights.shape[-2]
     blocks = weights.shape[-1] // MX_BLOCK_SIZE
-    permute_cache: Dict[Any, torch.Tensor] = {}
+    del is_gated
     for expert in weights:
         expert = expert.to(device=device, non_blocking=True)
         quantized, linear = fp4_quantize(
@@ -968,39 +952,16 @@ def _quantize_mxfp4_experts(
         )
         quantized = quantized.view(torch.uint8)
         linear = linear.view(torch.uint8).reshape(rows, blocks)
-        cutlass = block_scale_interleave(linear.contiguous()).reshape(rows, blocks)
-        if is_gated:
-            weight_indices = _maybe_get_cached_w3_w1_permute_indices(
-                permute_cache, quantized, 128, is_gated_act_gemm=True
-            )
-            scale_indices = _maybe_get_cached_w3_w1_permute_indices(
-                permute_cache, linear, 128, num_elts_per_sf=16, is_gated_act_gemm=True
-            )
-        else:
-            weight_indices = get_w2_permute_indices_with_cache(permute_cache, quantized, 128)
-            scale_indices = get_w2_permute_indices_with_cache(
-                permute_cache, linear, 128, num_elts_per_sf=16
-            )
-        shuffled_weights = quantized[weight_indices.to(device)].contiguous()
-        shuffled_scales = block_scale_interleave(linear[scale_indices.to(device)].contiguous())
-        kernel_packed.append(shuffled_weights.cpu())
         linear_packed.append(quantized.cpu())
-        swizzled_scales.append(
-            shuffled_scales.view(torch.float8_e4m3fn).reshape(rows, blocks).cpu()
-        )
         linear_scales.append(linear.reshape(rows, blocks).cpu())
-        cutlass_scales.append(cutlass.cpu())
     return (
-        torch.stack(kernel_packed).view(torch.int8).contiguous(),
         torch.stack(linear_packed).view(torch.int8).contiguous(),
-        torch.stack(swizzled_scales).contiguous(),
         torch.stack(linear_scales).view(torch.int8).contiguous(),
-        torch.stack(cutlass_scales).view(torch.int8).contiguous(),
     )
 
 
 def build_w4a8_workload_tensors(
-    shape: Any, seq_len: int, seed: int, *, device: str
+    shape: Any, seq_len: int, seed: int, *, device: str, include_static: bool = True
 ) -> Dict[str, torch.Tensor]:
     _require_public_quantization_runtime(device)
     from flashinfer import mxfp8_quantize
@@ -1035,6 +996,15 @@ def build_w4a8_workload_tensors(
         .contiguous()
     )
 
+    tensors = {
+        "routing_logits": routing_logits.contiguous(),
+        "routing_bias": routing_bias.contiguous(),
+        "hidden_states": hidden_states,
+        "hidden_states_scale": hidden_states_scale,
+    }
+    if not include_static:
+        return tensors
+
     gemm1_source = torch.randn(
         shape.num_local_experts,
         2 * shape.intermediate_size,
@@ -1049,29 +1019,14 @@ def build_w4a8_workload_tensors(
         dtype=torch.bfloat16,
         generator=generator,
     )
-    (gemm1_weights, gemm1_weights_linear, gemm1_scale, gemm1_scale_linear, gemm1_scale_cutlass) = (
-        _quantize_mxfp4_experts(gemm1_source, device, True)
+    gemm1_weights, gemm1_scale = _quantize_mxfp4_experts(gemm1_source, device, True)
+    gemm2_weights, gemm2_scale = _quantize_mxfp4_experts(gemm2_source, device, False)
+    tensors.update(
+        {
+            "gemm1_weights": gemm1_weights,
+            "gemm1_weights_scale": gemm1_scale,
+            "gemm2_weights": gemm2_weights,
+            "gemm2_weights_scale": gemm2_scale,
+        }
     )
-    (gemm2_weights, gemm2_weights_linear, gemm2_scale, gemm2_scale_linear, gemm2_scale_cutlass) = (
-        _quantize_mxfp4_experts(gemm2_source, device, False)
-    )
-    output_scale = torch.ones(shape.num_local_experts, dtype=torch.float32)
-    return {
-        "routing_logits": routing_logits.contiguous(),
-        "routing_bias": routing_bias.contiguous(),
-        "hidden_states": hidden_states,
-        "hidden_states_scale": hidden_states_scale,
-        "gemm1_weights": gemm1_weights,
-        "gemm1_weights_linear": gemm1_weights_linear,
-        "gemm1_weights_scale": gemm1_scale,
-        "gemm1_weights_scale_linear": gemm1_scale_linear,
-        "gemm1_weights_scale_cutlass": gemm1_scale_cutlass,
-        "gemm2_weights": gemm2_weights,
-        "gemm2_weights_linear": gemm2_weights_linear,
-        "gemm2_weights_scale": gemm2_scale,
-        "gemm2_weights_scale_linear": gemm2_scale_linear,
-        "gemm2_weights_scale_cutlass": gemm2_scale_cutlass,
-        "output1_scale_scalar": output_scale,
-        "output1_scale_gate_scalar": output_scale.clone(),
-        "output2_scale_scalar": output_scale.clone(),
-    }
+    return tensors

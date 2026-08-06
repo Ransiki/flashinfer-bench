@@ -13,9 +13,10 @@ W4A8 means MXFP4 expert weights and MXFP8 activations; it is not the NvFP4 x NvF
 No solution passes private cubin arguments or uses local cubin pools, and all solutions fix the
 activation to public SwiGLU.
 
-This example targets the latest FlashInfer release API. FP8 requires
-`flashinfer-python>=0.6.14`; W4A8 requires `flashinfer-python>=0.6.15` and an SM100/SM103 Blackwell
-GPU for public MXFP4/MXFP8 workload generation and execution.
+This example targets the latest FlashInfer release API and is currently validated with public
+`flashinfer-python==0.6.16.post1`. FP8 requires `flashinfer-python>=0.6.14`; W4A8 requires
+`flashinfer-python>=0.6.15` and an SM100/SM103 Blackwell GPU for public MXFP4/MXFP8 workload
+generation and execution.
 
 Generate a local trace-set:
 
@@ -66,7 +67,7 @@ flashinfer-bench run --local tmp/moe-trace \
   --solutions flashinfer_fp8_block_scale_moe \
   --warmup-runs 10 \
   --iterations 50 \
-  --num-trials 1
+  --num-trials 3
 ```
 
 W4A8 definitions generate both TRTLLM-Gen and CUTLASS solutions. Omit `--solutions` to run both.
@@ -101,7 +102,7 @@ python -m examples.moe.standalone_bench \
   --all \
   --warmup-runs 10 \
   --iterations 50 \
-  --repeats 1 \
+  --repeats 3 \
   --output tmp/moe-standalone.json
 ```
 
@@ -125,7 +126,8 @@ method differences.
 
 Current scope covers FP8 block-scale and W4A8 MXFP4 x MXFP8 MoE with default routing and
 DeepSeek-V3 sigmoid/correction-bias/grouped-top-k routing through the public FlashInfer release.
-The W4A8 trace stores TRTLLM-Gen-swizzled, CUTLASS-128x4, and reference-linear UE8M0 scale layouts
-derived from the same quantized weights. It validates the numerical contract of local EP slices,
-but does not run a distributed TP/EP process group. Private activation/cubin paths remain out of
-scope.
+The W4A8 workload stores one canonical linear MXFP4/UE8M0 layout. Each solution converts and caches
+its backend-specific layout before timed execution. Workloads for different token counts share one
+static expert-weight blob instead of duplicating model weights. The example validates the numerical
+contract of local EP slices, but does not run a distributed TP/EP process group. Private
+activation/cubin paths remain out of scope.

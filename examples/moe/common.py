@@ -10,16 +10,25 @@ from __future__ import annotations
 import json
 import os
 import statistics
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import safetensors.torch
 import torch
 
+from examples.moe.models import (
+    BLOCK_SIZE,
+    FP8_QUANTIZATION as FP8_QUANTIZATION,
+    W4A8_QUANTIZATION,
+    MoeShape,
+    definition_name,
+)
+from examples.moe.presets import (
+    PRESET_SHAPES as PRESET_SHAPES,
+    SYNTHETIC_COVERAGE_SHAPES as SYNTHETIC_COVERAGE_SHAPES,
+)
 from examples.moe.w4a8 import (
     W4A8_CUTLASS_SOLUTION_NAME,
-    W4A8_QUANTIZATION,
     W4A8_SOLUTION_NAME,
     build_w4a8_cutlass_solution,
     build_w4a8_definition,
@@ -28,323 +37,13 @@ from examples.moe.w4a8 import (
 )
 
 
-BLOCK_SIZE = 128
-FP8_QUANTIZATION = "fp8_block_scale"
 WORKLOAD_ACTIVATION_AMPLITUDE = 2.0
 WORKLOAD_WEIGHT_AMPLITUDE = 1.0
+STATIC_TENSOR_NAMES = frozenset(
+    {"gemm1_weights", "gemm1_weights_scale", "gemm2_weights", "gemm2_weights_scale"}
+)
 SOLUTION_NAME = "flashinfer_fp8_block_scale_moe"
 SOLUTION_AUTHOR = "baseline"
-
-
-@dataclass(frozen=True)
-class MoeShape:
-    seq_lens: tuple[int, ...] = (16,)
-    num_experts: int = 8
-    top_k: int = 2
-    num_local_experts: int = 8
-    hidden_size: int = 1024
-    intermediate_size: int = 512
-    local_expert_offset: int = 0
-    routing_skew: float = 0.0
-    routing_bias_amplitude: float = 0.0
-    routed_scaling_factor: float = 1.0
-    routing_method: str = "default"
-    n_group: Optional[int] = None
-    topk_group: Optional[int] = None
-    quantization: str = FP8_QUANTIZATION
-    model_tag: str = "synthetic"
-    model_source: str = "synthetic smoke profile"
-
-    @property
-    def gemm1_out_size(self) -> int:
-        return 2 * self.intermediate_size
-
-    @property
-    def num_hidden_blocks(self) -> int:
-        return self.hidden_size // BLOCK_SIZE
-
-    @property
-    def num_intermediate_blocks(self) -> int:
-        return self.intermediate_size // BLOCK_SIZE
-
-    @property
-    def num_gemm1_out_blocks(self) -> int:
-        return self.gemm1_out_size // BLOCK_SIZE
-
-    def validate(self) -> None:
-        if not self.seq_lens:
-            raise ValueError("seq_lens must not be empty")
-        if any(seq_len <= 0 for seq_len in self.seq_lens):
-            raise ValueError("all seq_lens must be positive")
-        if self.num_experts <= 0:
-            raise ValueError("num_experts must be positive")
-        if self.num_local_experts <= 0:
-            raise ValueError("num_local_experts must be positive")
-        if self.top_k <= 0 or self.top_k >= self.num_experts:
-            raise ValueError("top_k must be in [1, num_experts)")
-        if self.num_local_experts > self.num_experts:
-            raise ValueError("num_local_experts must not exceed num_experts")
-        if self.local_expert_offset < 0:
-            raise ValueError("local_expert_offset must be non-negative")
-        if self.local_expert_offset + self.num_local_experts > self.num_experts:
-            raise ValueError("local_expert_offset + num_local_experts must not exceed num_experts")
-        if self.hidden_size % BLOCK_SIZE != 0:
-            raise ValueError(f"hidden_size must be divisible by {BLOCK_SIZE}")
-        if self.intermediate_size % BLOCK_SIZE != 0:
-            raise ValueError(f"intermediate_size must be divisible by {BLOCK_SIZE}")
-        if self.routed_scaling_factor <= 0:
-            raise ValueError("routed_scaling_factor must be positive")
-        if self.routing_bias_amplitude < 0:
-            raise ValueError("routing_bias_amplitude must be non-negative")
-        if self.routing_method not in {"default", "deepseek_v3"}:
-            raise ValueError("routing_method must be 'default' or 'deepseek_v3'")
-        if self.quantization not in {FP8_QUANTIZATION, W4A8_QUANTIZATION}:
-            raise ValueError(f"quantization must be {FP8_QUANTIZATION!r} or {W4A8_QUANTIZATION!r}")
-        if self.routing_method == "default":
-            if self.n_group is not None or self.topk_group is not None:
-                raise ValueError("default routing does not accept grouped-routing parameters")
-        else:
-            if self.n_group is None or self.topk_group is None:
-                raise ValueError("deepseek_v3 routing requires n_group and topk_group")
-            if self.n_group <= 0 or self.num_experts % self.n_group != 0:
-                raise ValueError("n_group must divide num_experts")
-            if self.num_experts // self.n_group < 2:
-                raise ValueError("each DeepSeek expert group must contain at least two experts")
-            if self.topk_group <= 0 or self.topk_group > self.n_group:
-                raise ValueError("topk_group must be in [1, n_group]")
-            if self.top_k > self.topk_group * (self.num_experts // self.n_group):
-                raise ValueError("selected DeepSeek groups must contain at least top_k experts")
-
-
-DEEPSEEK_MODEL_SOURCE = (
-    "deepseek-ai/DeepSeek-V3 config.json: hidden_size=7168, "
-    "moe_intermediate_size=2048, n_routed_experts=256, "
-    "num_experts_per_tok=8, routed_scaling_factor=2.5"
-)
-QWEN_MODEL_SOURCE = (
-    "Qwen/Qwen3-235B-A22B config.json: hidden_size=4096, "
-    "moe_intermediate_size=1536, num_experts=128, num_experts_per_tok=8"
-)
-
-
-def _synthetic_coverage_shapes() -> tuple[MoeShape, ...]:
-    shapes: List[MoeShape] = []
-
-    # Sweep token count and top-k using full local expert residency.
-    for top_k in (1, 2, 4, 8):
-        shapes.append(
-            MoeShape(
-                seq_lens=(1, 16, 64),
-                num_experts=16,
-                top_k=top_k,
-                num_local_experts=16,
-                hidden_size=1024,
-                intermediate_size=512,
-                model_tag="synthetic-coverage",
-                model_source="synthetic top-k and token-count coverage profile",
-            )
-        )
-
-    # Sweep routing balance without changing the mathematical definition.
-    for routing_skew in (2.0, 8.0):
-        shapes.append(
-            MoeShape(
-                seq_lens=(16,),
-                num_experts=8,
-                top_k=2,
-                num_local_experts=8,
-                hidden_size=1024,
-                intermediate_size=512,
-                routing_skew=routing_skew,
-                model_tag="synthetic-routing",
-                model_source="synthetic balanced-to-heavy routing coverage profile",
-            )
-        )
-
-    # Sweep local expert subset sizes and offsets, including remote routes.
-    for num_local_experts, offsets in ((1, (0, 7)), (2, (0, 3, 6)), (4, (0, 4))):
-        for offset in offsets:
-            shapes.append(
-                MoeShape(
-                    seq_lens=(16,),
-                    num_experts=8,
-                    top_k=2,
-                    num_local_experts=num_local_experts,
-                    local_expert_offset=offset,
-                    hidden_size=1024,
-                    intermediate_size=512,
-                    model_tag="synthetic-ep-slice",
-                    model_source="synthetic local expert subset and offset coverage profile",
-                )
-            )
-    return tuple(shapes)
-
-
-SYNTHETIC_COVERAGE_SHAPES = _synthetic_coverage_shapes()
-
-
-PRESET_SHAPES: Dict[str, tuple[MoeShape, ...]] = {
-    "smoke": (MoeShape(),),
-    "correctness": (
-        MoeShape(seq_lens=(1, 16)),
-        MoeShape(
-            seq_lens=(16,),
-            num_experts=8,
-            top_k=2,
-            num_local_experts=4,
-            local_expert_offset=0,
-            model_tag="synthetic-ep-slice",
-            model_source="synthetic EP correctness profile",
-        ),
-        MoeShape(
-            seq_lens=(16,),
-            num_experts=8,
-            top_k=2,
-            num_local_experts=4,
-            local_expert_offset=4,
-            model_tag="synthetic-ep-slice",
-            model_source="synthetic EP correctness profile",
-        ),
-    ),
-    "coverage": SYNTHETIC_COVERAGE_SHAPES
-    + (
-        MoeShape(
-            seq_lens=(16,),
-            num_experts=256,
-            top_k=8,
-            num_local_experts=8,
-            hidden_size=7168,
-            intermediate_size=2048,
-            local_expert_offset=32,
-            routing_skew=8.0,
-            routing_bias_amplitude=0.1,
-            routed_scaling_factor=2.5,
-            routing_method="deepseek_v3",
-            n_group=8,
-            topk_group=4,
-            model_tag="deepseek-v3-r1-routing-local-slice",
-            model_source=DEEPSEEK_MODEL_SOURCE,
-        ),
-        MoeShape(
-            seq_lens=(16,),
-            num_experts=256,
-            top_k=8,
-            num_local_experts=8,
-            hidden_size=7168,
-            intermediate_size=2048,
-            local_expert_offset=32,
-            routing_skew=8.0,
-            model_tag="deepseek-v3-r1-local-slice",
-            model_source=DEEPSEEK_MODEL_SOURCE,
-        ),
-        MoeShape(
-            seq_lens=(16,),
-            num_experts=128,
-            top_k=8,
-            num_local_experts=8,
-            hidden_size=4096,
-            intermediate_size=1536,
-            local_expert_offset=16,
-            routing_skew=8.0,
-            model_tag="qwen3-235b-a22b-local-slice",
-            model_source=QWEN_MODEL_SOURCE,
-        ),
-    ),
-    "nightly": SYNTHETIC_COVERAGE_SHAPES
-    + (
-        MoeShape(
-            seq_lens=(1, 16, 64, 256),
-            num_experts=256,
-            top_k=8,
-            num_local_experts=8,
-            hidden_size=7168,
-            intermediate_size=2048,
-            local_expert_offset=32,
-            routing_skew=8.0,
-            routing_bias_amplitude=0.1,
-            routed_scaling_factor=2.5,
-            routing_method="deepseek_v3",
-            n_group=8,
-            topk_group=4,
-            model_tag="deepseek-v3-r1-routing-local-slice",
-            model_source=DEEPSEEK_MODEL_SOURCE,
-        ),
-        MoeShape(
-            seq_lens=(1, 16, 64, 256),
-            num_experts=256,
-            top_k=8,
-            num_local_experts=8,
-            hidden_size=7168,
-            intermediate_size=2048,
-            local_expert_offset=32,
-            routing_skew=8.0,
-            model_tag="deepseek-v3-r1-local-slice",
-            model_source=DEEPSEEK_MODEL_SOURCE,
-        ),
-        MoeShape(
-            seq_lens=(1, 16, 64, 256),
-            num_experts=128,
-            top_k=8,
-            num_local_experts=8,
-            hidden_size=4096,
-            intermediate_size=1536,
-            local_expert_offset=16,
-            routing_skew=8.0,
-            model_tag="qwen3-235b-a22b-local-slice",
-            model_source=QWEN_MODEL_SOURCE,
-        ),
-    ),
-    "w4a8-smoke": (
-        MoeShape(
-            quantization=W4A8_QUANTIZATION,
-            model_tag="synthetic-w4a8-smoke",
-            model_source="synthetic MXFP4 x MXFP8 smoke profile",
-        ),
-    ),
-    "w4a8": (
-        MoeShape(
-            seq_lens=(1, 16, 64),
-            quantization=W4A8_QUANTIZATION,
-            model_tag="synthetic-w4a8-coverage",
-            model_source="synthetic MXFP4 x MXFP8 token-count coverage profile",
-        ),
-        MoeShape(
-            seq_lens=(16,),
-            num_experts=256,
-            top_k=8,
-            num_local_experts=8,
-            hidden_size=7168,
-            intermediate_size=2048,
-            local_expert_offset=32,
-            routing_skew=8.0,
-            routing_bias_amplitude=0.1,
-            routed_scaling_factor=2.5,
-            routing_method="deepseek_v3",
-            n_group=8,
-            topk_group=4,
-            quantization=W4A8_QUANTIZATION,
-            model_tag="deepseek-v3-r1-w4a8-routing-local-slice",
-            model_source=DEEPSEEK_MODEL_SOURCE,
-        ),
-    ),
-}
-
-
-def definition_name(shape: MoeShape) -> str:
-    if shape.routing_method == "deepseek_v3":
-        routing = f"ds_routing_topk{shape.top_k}_ng{shape.n_group}_kg{shape.topk_group}"
-    else:
-        routing = f"default_routing_topk{shape.top_k}"
-    quantization = (
-        "w4a8_mxfp4_mxfp8" if shape.quantization == W4A8_QUANTIZATION else "fp8_block_scale"
-    )
-    return (
-        f"moe_{quantization}_{routing}"
-        f"_ne{shape.num_experts}"
-        f"_e{shape.num_local_experts}"
-        f"_h{shape.hidden_size}"
-        f"_i{shape.intermediate_size}"
-    )
 
 
 REFERENCE_SOURCE = r"""
@@ -794,17 +493,15 @@ def build_definition(shape: MoeShape) -> Dict[str, Any]:
         },
         "reference": REFERENCE_SOURCE,
         "tags": [
-            "fi_api:flashinfer.fused_moe.trtllm_fp8_block_scale_moe",
             "quantization:float8_e4m3fn",
             "routing:default",
             "activation:swiglu",
-            "cubin:public-online",
             f"model:{shape.model_tag}",
             "scope:local-rank-slice",
         ],
         "description": (
-            "FlashInfer FP8 block-scale MoE benchmark using public SwiGLU activation "
-            "and online cubin resolution."
+            "FP8 block-scale local-rank MoE contract using SwiGLU activation and "
+            "default top-k routing."
         ),
         "constraints": [
             "hidden_size % 128 == 0",
@@ -838,18 +535,18 @@ def build_definition(shape: MoeShape) -> Dict[str, Any]:
             "routing:deepseek_v3" if tag == "routing:default" else tag for tag in definition["tags"]
         ]
         definition["description"] = (
-            "FlashInfer FP8 block-scale MoE benchmark using DeepSeek-V3 sigmoid, "
-            "correction-bias, and grouped top-k routing through the public API."
+            "FP8 block-scale local-rank MoE contract using DeepSeek-V3 sigmoid, "
+            "correction-bias, grouped top-k routing, and SwiGLU activation."
         )
-        definition["outputs"]["output"][
-            "description"
-        ] = "Final local MoE output after DeepSeek-V3 routing, SwiGLU, and expert projection."
-        definition["inputs"]["routing_logits"][
-            "description"
-        ] = "Routing logits consumed by sigmoid before grouped expert selection."
-        definition["inputs"]["routing_bias"][
-            "description"
-        ] = "Per-expert correction bias used for DeepSeek grouped expert selection."
+        definition["outputs"]["output"]["description"] = (
+            "Final local MoE output after DeepSeek-V3 routing, SwiGLU, and expert projection."
+        )
+        definition["inputs"]["routing_logits"]["description"] = (
+            "Routing logits consumed by sigmoid before grouped expert selection."
+        )
+        definition["inputs"]["routing_bias"]["description"] = (
+            "Per-expert correction bias used for DeepSeek grouped expert selection."
+        )
         definition["constraints"].extend(
             [
                 "num_experts % n_group == 0",
@@ -866,13 +563,28 @@ def solution_name_for_definition(definition_name: str, *, multi_definition: bool
     return f"{SOLUTION_NAME}__{definition_name}"
 
 
+def _has_definition_tag(definition: Dict[str, Any], tag: str) -> bool:
+    return tag in definition.get("tags", ())
+
+
+def _is_w4a8_definition(definition: Dict[str, Any]) -> bool:
+    return _has_definition_tag(definition, "quantization:w4a8")
+
+
+def _is_supported_moe_definition(definition: Dict[str, Any]) -> bool:
+    return definition.get("op_type") == "moe" and any(
+        tag in definition.get("tags", ())
+        for tag in ("quantization:float8_e4m3fn", "quantization:w4a8")
+    )
+
+
 def build_solution(definition: Dict[str, Any], *, multi_definition: bool = False) -> Dict[str, Any]:
-    if "w4a8_mxfp4_mxfp8" in definition["name"]:
+    if _is_w4a8_definition(definition):
         return build_w4a8_solution(definition, multi_definition=multi_definition)
     solution_name = solution_name_for_definition(
         definition["name"], multi_definition=multi_definition
     )
-    is_deepseek = "ds_routing" in definition["name"]
+    is_deepseek = _has_definition_tag(definition, "routing:deepseek_v3")
     source = (
         FLASHINFER_FP8_MOE_DEEPSEEK_SOLUTION_SOURCE
         if is_deepseek
@@ -902,7 +614,7 @@ def build_solutions(
     definition: Dict[str, Any], *, multi_definition: bool = False
 ) -> List[Dict[str, Any]]:
     primary = build_solution(definition, multi_definition=multi_definition)
-    if "w4a8_mxfp4_mxfp8" not in definition["name"]:
+    if not _is_w4a8_definition(definition):
         return [primary]
     return [primary, build_w4a8_cutlass_solution(definition, multi_definition=multi_definition)]
 
@@ -990,11 +702,22 @@ def dequantize_fp8_block_2d(x_fp8: torch.Tensor, scales: torch.Tensor) -> torch.
 
 
 def build_workload_tensors(
-    shape: MoeShape, seq_len: int, seed: int, *, quantization_device: str = "cuda:0"
+    shape: MoeShape,
+    seq_len: int,
+    seed: int,
+    *,
+    quantization_device: str = "cuda:0",
+    include_static: bool = True,
 ) -> Dict[str, torch.Tensor]:
     shape.validate()
     if shape.quantization == W4A8_QUANTIZATION:
-        return build_w4a8_workload_tensors(shape, seq_len, seed, device=quantization_device)
+        return build_w4a8_workload_tensors(
+            shape,
+            seq_len,
+            seed,
+            device=quantization_device,
+            include_static=include_static,
+        )
     generator = torch.Generator(device="cpu")
     generator.manual_seed(seed)
 
@@ -1017,6 +740,15 @@ def build_workload_tensors(
     )
     hidden_states, hidden_scale_seq = _fp8_block_quant_1d(hidden_bf16)
 
+    tensors = {
+        "routing_logits": routing_logits.contiguous(),
+        "routing_bias": routing_bias.contiguous(),
+        "hidden_states": hidden_states.contiguous(),
+        "hidden_states_scale": hidden_scale_seq.transpose(0, 1).contiguous(),
+    }
+    if not include_static:
+        return tensors
+
     gemm1_bf16 = WORKLOAD_WEIGHT_AMPLITUDE * torch.randn(
         shape.num_local_experts,
         shape.gemm1_out_size,
@@ -1034,16 +766,15 @@ def build_workload_tensors(
     gemm1_weights, gemm1_weights_scale = _fp8_block_quant_2d(gemm1_bf16)
     gemm2_weights, gemm2_weights_scale = _fp8_block_quant_2d(gemm2_bf16)
 
-    return {
-        "routing_logits": routing_logits.contiguous(),
-        "routing_bias": routing_bias.contiguous(),
-        "hidden_states": hidden_states.contiguous(),
-        "hidden_states_scale": hidden_scale_seq.transpose(0, 1).contiguous(),
-        "gemm1_weights": gemm1_weights.contiguous(),
-        "gemm1_weights_scale": gemm1_weights_scale.contiguous(),
-        "gemm2_weights": gemm2_weights.contiguous(),
-        "gemm2_weights_scale": gemm2_weights_scale.contiguous(),
-    }
+    tensors.update(
+        {
+            "gemm1_weights": gemm1_weights.contiguous(),
+            "gemm1_weights_scale": gemm1_weights_scale.contiguous(),
+            "gemm2_weights": gemm2_weights.contiguous(),
+            "gemm2_weights_scale": gemm2_weights_scale.contiguous(),
+        }
+    )
+    return tensors
 
 
 def write_json(data: Any, path: Path) -> None:
@@ -1109,7 +840,7 @@ def create_trace_set_from_shapes(
     seen_definitions: set[str] = set()
     workload_index = 0
 
-    for shape in shapes:
+    for shape_index, shape in enumerate(shapes):
         definition = build_definition(shape)
         solutions = build_solutions(definition, multi_definition=multi_definition)
         if definition["name"] not in seen_definitions:
@@ -1127,7 +858,14 @@ def create_trace_set_from_shapes(
             seen_definitions.add(definition["name"])
 
         workload_traces = workload_traces_by_definition.setdefault(definition["name"], [])
-        for seq_len in shape.seq_lens:
+        static_blob_rel = (
+            Path("blob")
+            / "workloads"
+            / "moe"
+            / definition["name"]
+            / f"weights_shape{shape_index}_off{shape.local_expert_offset}_seed{seed}.safetensors"
+        )
+        for seq_len_index, seq_len in enumerate(shape.seq_lens):
             workload_seed = seed + workload_index
             workload_index += 1
             workload_uuid = _workload_uuid(definition["name"], shape, seq_len, workload_seed)
@@ -1141,14 +879,35 @@ def create_trace_set_from_shapes(
             blob_abs = root / blob_rel
             blob_abs.parent.mkdir(parents=True, exist_ok=True)
             tensors = build_workload_tensors(
-                shape, seq_len=seq_len, seed=workload_seed, quantization_device=quantization_device
+                shape,
+                seq_len=seq_len,
+                seed=workload_seed,
+                quantization_device=quantization_device,
+                include_static=seq_len_index == 0,
             )
+            if seq_len_index == 0:
+                static_tensors = {
+                    name: tensors.pop(name) for name in STATIC_TENSOR_NAMES if name in tensors
+                }
+                static_blob_abs = root / static_blob_rel
+                static_blob_abs.parent.mkdir(parents=True, exist_ok=True)
+                safetensors.torch.save_file(static_tensors, static_blob_abs)
             safetensors.torch.save_file(tensors, blob_abs)
 
             inputs: Dict[str, Dict[str, Any]] = {
                 name: {"type": "safetensors", "path": str(blob_rel), "tensor_key": name}
                 for name in tensors.keys()
             }
+            inputs.update(
+                {
+                    name: {
+                        "type": "safetensors",
+                        "path": str(static_blob_rel),
+                        "tensor_key": name,
+                    }
+                    for name in STATIC_TENSOR_NAMES
+                }
+            )
             inputs.update(
                 {
                     "top_k": {"type": "scalar", "value": shape.top_k},
@@ -1254,11 +1013,7 @@ def _select_definition(root: Path, name: Optional[str]) -> Dict[str, Any]:
     candidates = [
         definition
         for definition in definitions.values()
-        if definition["op_type"] == "moe"
-        and (
-            "moe_fp8_block_scale" in definition["name"]
-            or "moe_w4a8_mxfp4_mxfp8" in definition["name"]
-        )
+        if _is_supported_moe_definition(definition)
     ]
     if len(candidates) != 1:
         raise ValueError(f"expected one MoE definition, found {len(candidates)}")
@@ -1291,11 +1046,7 @@ def list_benchmark_targets(
         selected_definitions = [
             definition
             for definition in definitions.values()
-            if definition["op_type"] == "moe"
-            and (
-                "moe_fp8_block_scale" in definition["name"]
-                or "moe_w4a8_mxfp4_mxfp8" in definition["name"]
-            )
+            if _is_supported_moe_definition(definition)
         ]
 
     workloads_by_definition: Dict[str, List[Dict[str, Any]]] = {
@@ -1380,9 +1131,7 @@ def _select_solution(
                 f"{definition['name']}, found {len(matches)}"
             )
         return matches[0]
-    preferred_base = (
-        W4A8_SOLUTION_NAME if "w4a8_mxfp4_mxfp8" in definition["name"] else SOLUTION_NAME
-    )
+    preferred_base = W4A8_SOLUTION_NAME if _is_w4a8_definition(definition) else SOLUTION_NAME
     matches = [
         solution
         for solution in solutions

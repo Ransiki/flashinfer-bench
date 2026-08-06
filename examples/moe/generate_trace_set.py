@@ -5,15 +5,9 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from examples.moe.common import (
-    FP8_QUANTIZATION,
-    PRESET_SHAPES,
-    MoeShape,
-    create_trace_set,
-    create_trace_set_from_shapes,
-    parse_seq_lens,
-)
-from examples.moe.w4a8 import W4A8_QUANTIZATION
+from examples.moe.common import create_trace_set, create_trace_set_from_shapes, parse_seq_lens
+from examples.moe.models import FP8_QUANTIZATION, W4A8_QUANTIZATION, MoeShape
+from examples.moe.presets import PRESET_SHAPES
 
 
 def main() -> None:

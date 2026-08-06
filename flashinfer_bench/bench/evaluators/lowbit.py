@@ -19,11 +19,22 @@ from .utils import allocate_outputs, normalize_result
 
 class LowBitEvaluator(DefaultEvaluator):
     DEFAULT_REQUIRED_MATCHED_RATIO = 0.95
+    QUANTIZATION_TAGS = frozenset(
+        {
+            "quantization:float4_e2m1fn_mxfp4",
+            "quantization:float8_e4m3fn",
+            "quantization:w4a8",
+        }
+    )
 
     @override
     @classmethod
     def can_evaluate(cls, definition: Definition) -> bool:
-        return "moe_fp8_block_scale" in definition.name
+        if "moe_fp8_block_scale" in definition.name:
+            return True
+        return definition.op_type == "moe" and bool(
+            cls.QUANTIZATION_TAGS.intersection(definition.tags)
+        )
 
     @override
     @classmethod
